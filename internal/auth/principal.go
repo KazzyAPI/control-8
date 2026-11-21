@@ -17,6 +17,7 @@ var ErrUnauthenticated = errors.New("unauthenticated")
 // Principal is the authenticated caller. For tokens, Groups are the owner's (AUTH-032).
 type Principal struct {
 	ID, Display, AuthMethod, CSRF string
+	UserID                        string // the person: the user id for sessions, the token owner's for tokens (membership, MEM-001)
 	Groups                        []string
 	BreakGlass                    bool
 	TokenRole, TokenNS            string // tokens only; TokenNS "" = every namespace
@@ -59,7 +60,7 @@ func Authenticate(db *sql.DB, authz, cookie string, now time.Time) (*Principal, 
 	if err != nil {
 		return nil, ErrUnauthenticated
 	}
-	p.BreakGlass = bg
+	p.BreakGlass, p.UserID = bg, p.ID
 	json.Unmarshal([]byte(groups), &p.Groups)
 	return &p, nil
 }
@@ -80,5 +81,5 @@ func byToken(db *sql.DB, plain string, now time.Time) (*Principal, error) {
 	// at most once a minute (AUTH-034)
 	db.Exec(`UPDATE token SET last_used_at=? WHERE id=? AND (last_used_at IS NULL OR last_used_at<?)`,
 		store.Ts(now), id, store.Ts(now.Add(-time.Minute)))
-	return &Principal{ID: id, Display: name, AuthMethod: "token", Groups: groups, TokenRole: role, TokenNS: ns.String}, nil
+	return &Principal{ID: id, UserID: owner, Display: name, AuthMethod: "token", Groups: groups, TokenRole: role, TokenNS: ns.String}, nil
 }

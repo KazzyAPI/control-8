@@ -17,8 +17,8 @@ func TestOpenMigrateTwiceIsNoop(t *testing.T) {
 	}
 	var n int
 	db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&n)
-	if n != 9 {
-		t.Fatalf("schema_migrations rows = %d, want 9", n)
+	if n != 10 {
+		t.Fatalf("schema_migrations rows = %d, want 10", n)
 	}
 	if _, err := db.Exec(`SELECT name FROM target`); err != nil {
 		t.Fatal(err)
@@ -91,7 +91,7 @@ func TestMigrate0009_Products(t *testing.T) {
 	if err := Migrate(db); err != nil {
 		t.Fatal(err)
 	}
-	if slugs() != before || count(`SELECT count(*) FROM audit_event WHERE action='asset.migrated_rename'`) != 1 || count(`SELECT count(*) FROM product`) != 1 || count(`SELECT count(*) FROM schema_migrations`) != 9 {
+	if slugs() != before || count(`SELECT count(*) FROM audit_event WHERE action='asset.migrated_rename'`) != 1 || count(`SELECT count(*) FROM product`) != 1 || count(`SELECT count(*) FROM schema_migrations`) != 10 {
 		t.Fatal("second Migrate changed the database")
 	}
 }

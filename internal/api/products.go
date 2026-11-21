@@ -123,6 +123,14 @@ func (s *server) loadProduct(w http.ResponseWriter, r *http.Request, p *auth.Pri
 		return x, false
 	}
 	role := s.prodRole(p, x.ID)
+	if !x.Builtin && role == 0 { // MEM-002: non-members get the directory entry and nothing else
+		if min == "viewer" && action == "product.get" {
+			return x, true
+		}
+		s.audit(r, p, action, "product", x.ID, "denied", map[string]any{"product": x.Slug, "reason": "not_a_member"})
+		problem(w, 404, "not_found", "not found")
+		return x, false
+	}
 	switch {
 	case min == "viewer" && s.canSeeProduct(p, x.ID):
 		return x, true
@@ -157,8 +165,30 @@ func (s *server) visibleStacks(p *auth.Principal, prodID string) []stackRec {
 	return slices.DeleteFunc(all, func(x stackRec) bool { return authz.EffectiveIn(s.db, p, x.NS, x.ProdID) == 0 })
 }
 
+// directoryJSON is what a non-member sees (MEM-002).
+func (s *server) directoryJSON(x prodRec) map[string]any {
+	owners := []map[string]any{}
+	for _, id := range s.ownerIDs(x.ID) {
+		owners = append(owners, s.userRef(id))
+	}
+	return map[string]any{"slug": x.Slug, "name": x.Name, "description": x.Desc, "owner": x.Owner,
+		"tags": json.RawMessage(x.Tags), "owners": owners, "member": false}
+}
+
 func (s *server) productJSON(p *auth.Principal, x prodRec) map[string]any {
+	role := s.prodRole(p, x.ID)
+	if !x.Builtin && role == 0 {
+		return s.directoryJSON(x)
+	}
 	m := x.base()
+	m["member"] = role > 0
+	m["owners"] = []map[string]any{}
+	for _, id := range s.ownerIDs(x.ID) {
+		m["owners"] = append(m["owners"].([]map[string]any), s.userRef(id))
+	}
+	if role > 0 {
+		m["my_role"] = auth.Roles[role-1]
+	}
 	stacks := s.visibleStacks(p, x.ID)
 	c := map[string]int{"applications": 0, "stacks": len(stacks), "prod": 0, "non_prod": 0, "unhealthy": 0, "open_findings": 0, "active_grants": 0}
 	for _, st := range stacks {
@@ -201,7 +231,7 @@ func (s *server) listProducts(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	rows.Close()
 	items, next := []map[string]any{}, (*string)(nil)
 	for _, x := range all {
-		if !s.canSeeProduct(p, x.ID) {
+		if x.Builtin && !s.canSeeProduct(p, x.ID) { // unassigned stays on namespace rules (MEM-002)
 			continue
 		}
 		if len(items) == limit {
@@ -230,8 +260,13 @@ func validProductFields(tags []string, links []link) bool {
 }
 
 func (s *server) createProduct(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
-	if err := authz.Require(s.db, p, "", "global_admin"); err != nil {
-		s.deny(w, r, p, "product.create", err)
+	creator := authz.Effective(s.db, p, "") == 4
+	if !creator && s.cfg.ProductCreatorGroup != "" && slices.Contains(p.Groups, s.cfg.ProductCreatorGroup) { // MEM-005
+		creator = true
+	}
+	if !creator {
+		s.audit(r, p, "product.create", "product", "", "denied", nil)
+		problem(w, 403, "forbidden", "only global_admin or the product creator group can create products")
 		return
 	}
 	var in struct {
@@ -247,9 +282,6 @@ func (s *server) createProduct(w http.ResponseWriter, r *http.Request, p *auth.P
 	case !slugRe.MatchString(in.Slug) || strings.TrimSpace(in.Name) == "" || !validProductFields(in.Tags, in.Links):
 		problem(w, 400, "invalid_body", "slug and name are required; tags are at most 20 slugs; links need label and http(s) url")
 		return
-	case strings.TrimSpace(in.ApproverGroup) == "": // PRD-001: a real product always has an approver group
-		problem(w, 400, "approver_group_missing", "approver_group is required")
-		return
 	}
 	if in.Links == nil {
 		in.Links = []link{}
@@ -259,10 +291,13 @@ func (s *server) createProduct(w http.ResponseWriter, r *http.Request, p *auth.P
 	}
 	id, now := auth.NewID("prd"), store.Ts(s.now())
 	if _, err := s.db.Exec(`INSERT INTO product(id,slug,name,description,owner,links,approver_group,tags,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		id, in.Slug, in.Name, emptyNil(in.Description), emptyNil(in.Owner), mj(in.Links), in.ApproverGroup, mj(in.Tags), now, now); err != nil {
+		id, in.Slug, in.Name, emptyNil(in.Description), emptyNil(in.Owner), mj(in.Links), emptyNil(in.ApproverGroup), mj(in.Tags), now, now); err != nil {
 		s.audit(r, p, "product.create", "product", in.Slug, "failed", nil)
 		problem(w, 409, "product_exists", "product already exists")
 		return
+	}
+	if !p.BreakGlass && p.UserID != "" { // MEM-004: the creator is the first owner
+		s.db.Exec(`INSERT INTO product_owner(product_id,user_id,added_by,added_at) VALUES(?,?,?,?)`, id, p.UserID, p.UserID, now)
 	}
 	s.audit(r, p, "product.create", "product", id, "success", map[string]any{"slug": in.Slug, "approver_group": in.ApproverGroup})
 	x, _ := s.productBySlug(in.Slug)

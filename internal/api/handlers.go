@@ -34,6 +34,7 @@ func (s *server) routes(mux *http.ServeMux) (patterns []string) {
 	s.depRoutes(reg)
 	s.grantRoutes(reg)
 	s.productRoutes(reg)
+	s.membershipRoutes(reg)
 	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) { problem(w, 404, "not_found", "no such route") })
 	return
 }
@@ -61,9 +62,11 @@ func (s *server) me(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	if !p.IsToken() {
 		csrf = p.CSRF
 	}
+	mem, ownerOf := s.memberships(p)
 	writeJSON(w, 200, map[string]any{"id": p.ID, "display_name": p.Display, "auth_method": p.AuthMethod,
 		"global_admin": authz.Effective(s.db, p, "") == 4, "csrf_token": csrf,
-		"approver_for": s.approverFor(p.Groups), "approver_for_products": s.approverForProducts(p.Groups), "namespaces": ns, "active_grants": s.activeGrants(p)})
+		"approver_for": s.approverFor(p.Groups), "approver_for_products": s.approverForProducts(p.Groups), "namespaces": ns, "active_grants": s.activeGrants(p),
+		"memberships": mem, "owner_of": ownerOf, "pending_requests": s.pending(p), "approval_queue_count": s.approvalQueue(p)})
 }
 
 // tokens lists configured tokens: own (same owner), or all for global_admin. Never the hash (AUTH-033).

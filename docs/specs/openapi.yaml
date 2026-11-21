@@ -279,45 +279,35 @@ paths:
     parameters: [{$ref: '#/components/parameters/product'}]
     get: {tags: [products], operationId: getProductOverview, responses: {'200': {description: Matrix, content: {application/json: {schema: {$ref: '#/components/schemas/ProductOverview'}}}}}}
   /products/{product}/members:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/product'}]
     get: {tags: [products], operationId: listProductMembers, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/ProductMember'}}}}}}}}}
   /products/{product}/members/{user}:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/product'}, {name: user, in: path, required: true, schema: {type: string}}]
     put: {tags: [products], operationId: setProductMember, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [role], additionalProperties: false, properties: {role: {$ref: '#/components/schemas/Role'}}}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ProductMember'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
     delete: {tags: [products], operationId: removeProductMember, responses: {'204': {description: Removed}, '403': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/owners:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/product'}]
     get: {tags: [products], operationId: listProductOwners, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/User'}}}}}}}}}
     post: {tags: [products], operationId: addProductOwner, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [user], additionalProperties: false, properties: {user: {type: string}}}}}}, responses: {'201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/owners/{user}:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/product'}, {name: user, in: path, required: true, schema: {type: string}}]
     delete: {tags: [products], operationId: removeProductOwner, responses: {'204': {description: Removed}, '409': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/access-requests:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/product'}]
     get: {tags: [products], operationId: listProductAccessRequests, parameters: [{name: status, in: query, schema: {type: string, enum: [requested, approved, denied, cancelled]}}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequestList'}}}}}}
     post: {tags: [products], operationId: requestProductAccess, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [reason], additionalProperties: false, properties: {reason: {type: string, minLength: 10, maxLength: 500}, requested_role: {type: string, enum: [viewer, operator], default: operator}}}}}}, responses: {'201': {description: Requested, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequest'}}}}, '409': {$ref: '#/components/responses/Problem'}}}
   /access-requests/mine:
-    x-milestone: M17c
     get: {tags: [products], operationId: listMyAccessRequests, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequestList'}}}}}}
   /access-requests/{id}/approve:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/id'}]
     post: {tags: [products], operationId: approveAccessRequest, requestBody: {required: false, content: {application/json: {schema: {type: object, additionalProperties: false, properties: {granted_role: {type: string, enum: [viewer, operator]}, note: {type: string, maxLength: 500}}}}}}, responses: {'200': {description: Approved, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequest'}}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}}
   /access-requests/{id}/deny:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/id'}]
     post: {tags: [products], operationId: denyAccessRequest, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [note], additionalProperties: false, properties: {note: {type: string, minLength: 1, maxLength: 500}}}}}}, responses: {'200': {description: Denied, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequest'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /access-requests/{id}/cancel:
-    x-milestone: M17c
     parameters: [{$ref: '#/components/parameters/id'}]
     post: {tags: [products], operationId: cancelAccessRequest, responses: {'200': {description: Cancelled, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequest'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /users:
-    x-milestone: M17c
     get: {tags: [access], operationId: searchUsers, parameters: [{name: q, in: query, required: true, schema: {type: string, minLength: 2}}, {$ref: '#/components/parameters/limit'}], responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/User'}}}}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /migrations/dry-run:
     x-milestone: M17b

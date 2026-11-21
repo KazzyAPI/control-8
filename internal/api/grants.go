@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,8 +72,8 @@ func (s *server) grantUser(p *auth.Principal) string {
 	return id
 }
 
-// grantOK is the prod gate (GRT-010, GRT-011, GRT-016): non-prod passes; break-glass bypasses; otherwise
-// the caller needs an approved/active grant for exactly this (target, namespace) right now.
+// grantOK is the prod front door (GRT-010, GRT-011, GRT-016, GRT-030): non-prod passes; break-glass bypasses;
+// otherwise the caller needs an ACTIVE grant (started, not expired) for exactly this (target, namespace, product).
 func (s *server) grantOK(w http.ResponseWriter, r *http.Request, p *auth.Principal, x stackRec, action string, gr *grantRef) bool {
 	switch {
 	case x.Tier != "prod":
@@ -85,7 +84,8 @@ func (s *server) grantOK(w http.ResponseWriter, r *http.Request, p *auth.Princip
 	}
 	now := store.Ts(s.now())
 	var id string
-	if uid := s.grantUser(p); uid != "" { // PRD-020: scope is (target, namespace, product)
+	uid := s.grantUser(p)
+	if uid != "" { // PRD-020: scope is (target, namespace, product)
 		s.db.QueryRow(`SELECT id FROM access_grant WHERE requester_id=? AND target_id=? AND namespace_id=? AND product_id=? AND status IN ('approved','active')
 			AND starts_at<=? AND expires_at>? ORDER BY expires_at DESC LIMIT 1`, uid, x.TargetID, x.NSID, x.ProdID, now, now).Scan(&id)
 	}
@@ -94,11 +94,41 @@ func (s *server) grantOK(w http.ResponseWriter, r *http.Request, p *auth.Princip
 		return true
 	}
 	s.auditNS(r, p, x.NS, action, "stack", x.ID, "denied", map[string]any{"reason": "grant_required", "product": x.Product})
+	body := map[string]any{"type": "about:blank", "title": "Forbidden", "status": 403, "code": "grant_required",
+		"detail": "prod-tier deployments need an active elevated-access grant",
+		"scope":  map[string]any{"target": x.Target, "namespace": x.NS, "product": x.Product, "environment": x.Env}, "approvers": s.approverNames(x.ProdID, x.NSID),
+		"pending_grant": nil, "request_url": "/p/" + x.Product + "/access/ea"}
+	if x.Env != nil {
+		body["request_url"] = "/p/" + x.Product + "/access/ea?environment=" + *x.Env
+	}
+	var pid, pst string
+	if uid != "" && s.db.QueryRow(`SELECT id,status FROM access_grant WHERE requester_id=? AND target_id=? AND namespace_id=? AND product_id=? AND status IN ('requested','approved','active') ORDER BY rowid DESC LIMIT 1`,
+		uid, x.TargetID, x.NSID, x.ProdID).Scan(&pid, &pst) == nil {
+		body["pending_grant"] = map[string]any{"id": pid, "status": pst}
+	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(403)
-	json.NewEncoder(w).Encode(map[string]any{"type": "about:blank", "title": "Forbidden", "status": 403, "code": "grant_required",
-		"detail": "prod deployments need an active access grant", "scope": map[string]string{"target": x.Target, "namespace": x.NS, "product": x.Product}})
+	json.NewEncoder(w).Encode(body)
 	return false
+}
+
+// approverNames lists who can approve an EA grant for the product (owner display names, then the group; MEM-007).
+func (s *server) approverNames(prodID, nsID string) []string {
+	var group *string
+	var builtin bool
+	s.db.QueryRow(`SELECT approver_group,builtin FROM product WHERE id=?`, prodID).Scan(&group, &builtin)
+	if builtin {
+		s.db.QueryRow(`SELECT approver_group FROM namespace WHERE id=?`, nsID).Scan(&group)
+	}
+	owners, _ := s.approverParts(prodID, builtin, "")
+	out := []string{}
+	for _, id := range owners {
+		out = append(out, s.userRef(id)["display_name"].(string))
+	}
+	if g := ptrStr(group); g != "" {
+		out = append(out, g)
+	}
+	return out
 }
 
 // grantStillValid is the worker re-check (GRT-012): the grant recorded at request time must still cover now.
@@ -181,15 +211,52 @@ func (g grantRec) JSON(now time.Time) map[string]any {
 		"decision_note": g.Note, "revoked_by": g.RevBy, "revoked_at": g.RevAt, "revoke_reason": g.RevReason, "created_at": g.Created}
 }
 
-// isApprover: member of the grant's current resolved approver group (GRT-020, PRD-021).
-func (g grantRec) isApprover(p *auth.Principal) bool {
-	r := g.resolved()
-	return r != "" && slices.Contains(p.Groups, r)
+// approverParts of a grant: its product's owners and resolved approver group (MEM-007; unassigned: namespace group).
+func (s *server) grantParts(g grantRec) (owners, members []string) {
+	return s.approverParts(g.ProdID, g.Builtin, g.resolved())
 }
 
-// canSee: the requester, a member of the resolved approver group, or global_admin (09 API table).
+// grantDecideCheck is decideCheck over the grant's approver set (GRT-020, MEM-007/008).
+func (s *server) grantDecideCheck(p *auth.Principal, g grantRec) (string, bool) {
+	owners, members := s.grantParts(g)
+	return s.decideCheck(p, owners, members, g.Requester)
+}
+
+func (s *server) isGrantApprover(p *auth.Principal, g grantRec) bool {
+	owners, members := s.grantParts(g)
+	return s.inApprovers(p, owners, members)
+}
+
+// canSeeGrant: the requester, an approver (owner or group member), or global_admin (09 API table).
 func (s *server) canSeeGrant(p *auth.Principal, g grantRec) bool {
-	return s.grantUser(p) == g.Requester || authz.Effective(s.db, p, "") == 4 || g.isApprover(p)
+	return s.grantUser(p) == g.Requester || authz.Effective(s.db, p, "") == 4 || s.isGrantApprover(p, g)
+}
+
+// fallbackRequired: nobody but the requester could approve (MEM-008).
+func (s *server) fallbackRequired(g grantRec) bool {
+	owners, members := s.grantParts(g)
+	return len(authz.ApproverSet(owners, members, g.Requester)) == 0
+}
+
+func (s *server) grantJSON(g grantRec) map[string]any {
+	m := g.JSON(s.now())
+	m["fallback_required"] = g.eff(s.now()) == "requested" && s.fallbackRequired(g)
+	return m
+}
+
+// grants loads grant rows with a WHERE/ORDER tail.
+func (s *server) grants(where string, args ...any) []grantRec {
+	rows, err := s.db.Query(grantSel+where, args...)
+	if err != nil {
+		return nil
+	}
+	var out []grantRec
+	for rows.Next() {
+		g, _ := scanGrant(rows)
+		out = append(out, g)
+	}
+	rows.Close()
+	return out
 }
 
 // publishGrant emits access_grant.updated (Requester + approver group + global_admin see it, EVT filter) and,
@@ -199,7 +266,7 @@ func (s *server) publishGrant(id, hook string) {
 	if err != nil {
 		return
 	}
-	j := g.JSON(s.now())
+	j := s.grantJSON(g)
 	s.publish(events.Event{Type: "access_grant.updated", At: s.now(), Namespace: g.NS, Data: j, Requester: g.Requester, Product: g.ProdID, Group: g.resolved()})
 	if hook != "" {
 		s.notify("access_grant."+hook, j)
@@ -207,11 +274,14 @@ func (s *server) publishGrant(id, hook string) {
 }
 
 // notify POSTs the signed webhook in the background (GRT-040, GRT-041); it never blocks or fails the caller.
-func (s *server) notify(event string, grant map[string]any) {
+func (s *server) notify(event string, grant map[string]any) { s.hook(event, "grant", grant) }
+
+// hook sends the signed webhook {event, at, <key>: obj} (GRT-040, MEM-012).
+func (s *server) hook(event, key string, grant map[string]any) {
 	if s.cfg.WebhookURL == "" {
 		return
 	}
-	body, _ := json.Marshal(map[string]any{"event": event, "at": store.Ts(s.now()), "grant": grant})
+	body, _ := json.Marshal(map[string]any{"event": event, "at": store.Ts(s.now()), key: grant})
 	mac := hmac.New(sha256.New, []byte(s.cfg.WebhookSecret))
 	mac.Write(body)
 	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
@@ -235,7 +305,7 @@ func (s *server) notify(event string, grant map[string]any) {
 			}
 			if i >= len(backoff) {
 				ns, _ := grant["namespace"].(string)
-				s.auditSystem(ns, "webhook.failed", "access_grant", grant["id"].(string), "failed", map[string]any{"event": event})
+				s.auditSystem(ns, "webhook.failed", key, grant["id"].(string), "failed", map[string]any{"event": event})
 				return
 			}
 			time.Sleep(backoff[i])
@@ -245,6 +315,7 @@ func (s *server) notify(event string, grant map[string]any) {
 
 // sweep persists time-driven transitions with system audit events (GRT-023). Safe to call at any time.
 func (s *server) sweep() {
+	s.sweepRequests()
 	rows, err := s.db.Query(grantSel + `WHERE g.status IN ('requested','approved','active')`)
 	if err != nil {
 		return
@@ -308,8 +379,14 @@ func (s *server) requestGrant(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		problem(w, 400, "invalid_body", "no such product")
 		return
 	}
-	if err := authz.RequireIn(s.db, p, in.Namespace, prodID, "operator"); err != nil { // GRT-022: namespace or product operator
-		s.denyNS(w, r, p, in.Namespace, "access_grant.request", err)
+	if builtin { // unassigned keeps AUTH-020 namespace semantics (GRT-022)
+		if err := authz.RequireIn(s.db, p, in.Namespace, prodID, "operator"); err != nil {
+			s.denyNS(w, r, p, in.Namespace, "access_grant.request", err)
+			return
+		}
+	} else if authz.EffectiveIn(s.db, p, "", prodID) < authz.Rank("operator") { // GRT-018, MEM-010
+		s.auditNS(r, p, in.Namespace, "access_grant.request", "access_grant", "", "denied", map[string]any{"reason": "not_a_member", "product": in.Product})
+		problem(w, 403, "not_a_member", "requesting elevated access needs a product role of at least operator")
 		return
 	}
 	var tgtID, ttier string
@@ -338,9 +415,9 @@ func (s *server) requestGrant(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	case ntier != "prod" && ttier != "prod" && envProd == 0:
 		problem(w, 400, "invalid_body", "scope is not prod; no grant needed")
 		return
-	case group == "":
+	case group == "" && builtin: // real products fall back to owners / global_admin (MEM-008)
 		s.auditNS(r, p, in.Namespace, "access_grant.request", "access_grant", "", "denied", map[string]any{"reason": "approver_group_missing", "product": in.Product})
-		problem(w, 409, "approver_group_missing", "the product has no approver_group (unassigned: the namespace has none)")
+		problem(w, 409, "approver_group_missing", "the namespace has no approver_group (unassigned product)")
 		return
 	}
 	uid := s.grantUser(p)
@@ -364,7 +441,7 @@ func (s *server) requestGrant(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	s.publishGrant(id, "requested")
 	g, _ := scanGrant(s.db.QueryRow(grantSel+`WHERE g.id=?`, id))
 	w.Header().Set("Location", "/api/v1/access-grants/"+id)
-	writeJSON(w, 201, g.JSON(now))
+	writeJSON(w, 201, s.grantJSON(g))
 }
 
 func utf8Len(s string) int { return len([]rune(s)) }
@@ -381,7 +458,7 @@ func (s *server) loadGrant(w http.ResponseWriter, r *http.Request, p *auth.Princ
 
 func (s *server) getGrant(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
 	if g, ok := s.loadGrant(w, r, p); ok {
-		writeJSON(w, 200, g.JSON(s.now()))
+		writeJSON(w, 200, s.grantJSON(g))
 	}
 }
 
@@ -423,14 +500,14 @@ func (s *server) grantList(w http.ResponseWriter, r *http.Request, p *auth.Princ
 	admin := authz.Effective(s.db, p, "") == 4
 	items, next := []map[string]any{}, (*string)(nil)
 	for _, g := range all {
-		if !(g.Requester == uid || !mine && (admin || g.isApprover(p))) || q.Get("status") != "" && g.eff(now) != q.Get("status") {
+		if !(g.Requester == uid || !mine && (admin || s.isGrantApprover(p, g))) || q.Get("status") != "" && g.eff(now) != q.Get("status") {
 			continue
 		}
 		if len(items) == limit {
 			next = cursor(strconv.FormatInt(items[limit-1]["_rowid"].(int64), 10))
 			break
 		}
-		m := g.JSON(now)
+		m := s.grantJSON(g)
 		m["_rowid"] = g.Rowid
 		items = append(items, m)
 	}
@@ -452,18 +529,22 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request, p *auth.Principa
 		problem(w, 403, reason, msg)
 		return g, false
 	}
+	code, fb := s.grantDecideCheck(p, g)
 	switch {
-	case p.IsToken():
-		return deny("token_not_allowed", "tokens cannot decide grants")
-	case p.BreakGlass:
-		return deny("break_glass_not_allowed", "break-glass sessions cannot decide grants")
-	case !g.isApprover(p):
-		return deny("forbidden", "only members of the grant's approver group can decide grants")
-	case p.ID == g.Requester:
-		return deny("self_approval", "the approver must differ from the requester")
+	case code == "token_not_allowed":
+		return deny(code, "tokens cannot decide grants")
+	case code == "break_glass_not_allowed":
+		return deny(code, "break-glass sessions cannot decide grants")
+	case code == "self_approval":
+		return deny(code, "the approver must differ from the requester")
+	case code != "":
+		return deny("forbidden", "only the product's approvers (owners or approver group) can decide grants")
 	case g.eff(s.now()) != "requested":
 		problem(w, 409, "invalid_state", "grant is not awaiting a decision")
 		return g, false
+	}
+	if fb { // MEM-008: no approver besides the requester; only global_admin decides
+		s.auditNS(r, p, g.NS, action+"_as_fallback", "access_grant", g.ID, "success", map[string]any{"product": g.Product})
 	}
 	return g, true
 }
@@ -512,7 +593,7 @@ func (s *server) approveGrant(w http.ResponseWriter, r *http.Request, p *auth.Pr
 	s.auditNS(r, p, g.NS, "access_grant.approve", "access_grant", g.ID, "success", map[string]any{"duration_minutes": mins, "product": g.Product})
 	s.publishGrant(g.ID, "approved")
 	g, _ = scanGrant(s.db.QueryRow(grantSel+`WHERE g.id=?`, g.ID))
-	writeJSON(w, 200, g.JSON(now))
+	writeJSON(w, 200, s.grantJSON(g))
 }
 
 func (s *server) denyGrant(w http.ResponseWriter, r *http.Request, p *auth.Principal) {
@@ -537,7 +618,7 @@ func (s *server) denyGrant(w http.ResponseWriter, r *http.Request, p *auth.Princ
 	s.auditNS(r, p, g.NS, "access_grant.deny", "access_grant", g.ID, "success", map[string]any{"product": g.Product})
 	s.publishGrant(g.ID, "denied")
 	g, _ = scanGrant(s.db.QueryRow(grantSel+`WHERE g.id=?`, g.ID))
-	writeJSON(w, 200, g.JSON(s.now()))
+	writeJSON(w, 200, s.grantJSON(g))
 }
 
 // revokeGrant: the requester, an approver-group member or global_admin (GRT-024); also cancels a requested grant.
@@ -554,7 +635,7 @@ func (s *server) revokeGrant(w http.ResponseWriter, r *http.Request, p *auth.Pri
 		problem(w, 400, "invalid_body", "reason is required (at most 500 characters)")
 		return
 	}
-	if !(s.grantUser(p) == g.Requester || authz.Effective(s.db, p, "") == 4 || g.isApprover(p)) {
+	if !(s.grantUser(p) == g.Requester || authz.Effective(s.db, p, "") == 4 || s.isGrantApprover(p, g)) {
 		s.auditNS(r, p, g.NS, "access_grant.revoke", "access_grant", g.ID, "denied", map[string]any{"product": g.Product})
 		problem(w, 403, "forbidden", "not allowed to revoke this grant")
 		return
@@ -572,7 +653,7 @@ func (s *server) revokeGrant(w http.ResponseWriter, r *http.Request, p *auth.Pri
 	s.auditNS(r, p, g.NS, "access_grant.revoke", "access_grant", g.ID, "success", map[string]any{"was": g.Status, "product": g.Product})
 	s.publishGrant(g.ID, "revoked")
 	g, _ = scanGrant(s.db.QueryRow(grantSel+`WHERE g.id=?`, g.ID))
-	writeJSON(w, 200, g.JSON(s.now()))
+	writeJSON(w, 200, s.grantJSON(g))
 }
 
 // activeGrants feeds /me (Principal.active_grants).
@@ -585,7 +666,7 @@ func (s *server) activeGrants(p *auth.Principal) []map[string]any {
 	defer rows.Close()
 	for rows.Next() {
 		if g, _ := scanGrant(rows); g.eff(s.now()) == "active" {
-			out = append(out, g.JSON(s.now()))
+			out = append(out, s.grantJSON(g))
 		}
 	}
 	return out

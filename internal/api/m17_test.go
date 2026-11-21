@@ -131,13 +131,13 @@ func TestAUTH024_PRD011_PrecedenceMatrix(t *testing.T) {
 		want                     []int // in `who` order
 	}{
 		{"stack read", "GET", "/api/v1/namespaces/a/stacks/api", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 404, 404}},
-		{"stack write", "POST", "/api/v1/namespaces/a/stacks/api/revisions", `{}`, []int{403, 400, 400, 403, 400, 400, 403, 400, 400, 404, 404}},
+		{"stack write", "POST", "/api/v1/namespaces/a/stacks/api/revisions", `{}`, []int{403, 400, 400, 403, 403, 403, 403, 400, 400, 404, 404}}, // MEM-003: namespace role is at most viewer on a product stack
 		{"namespace read", "GET", "/api/v1/namespaces/a", "", []int{404, 404, 404, 200, 200, 200, 200, 200, 200, 404, 404}},
 		{"namespace write", "PATCH", "/api/v1/namespaces/a", `{"display_name":"A2"}`, []int{404, 404, 404, 403, 403, 200, 403, 403, 200, 404, 404}},
-		{"product read", "GET", "/api/v1/products/shop", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 404, 404}},
-		{"product write", "PATCH", "/api/v1/products/shop", `{"description":"d"}`, []int{403, 403, 200, 403, 403, 403, 403, 403, 200, 404, 404}},
-		{"application read", "GET", "/api/v1/products/shop/applications/api", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 404, 404}},
-		{"application write", "PATCH", "/api/v1/products/shop/applications/api", `{"owner":"me"}`, []int{403, 200, 200, 403, 403, 403, 403, 200, 200, 404, 404}},
+		{"product read", "GET", "/api/v1/products/shop", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200}}, // MEM-002: non-members still get the directory entry
+		{"product write", "PATCH", "/api/v1/products/shop", `{"description":"d"}`, []int{403, 403, 200, 404, 404, 404, 403, 403, 200, 404, 404}}, // MEM-002
+		{"application read", "GET", "/api/v1/products/shop/applications/api", "", []int{200, 200, 200, 404, 404, 404, 200, 200, 200, 404, 404}}, // MEM-002
+		{"application write", "PATCH", "/api/v1/products/shop/applications/api", `{"owner":"me"}`, []int{403, 200, 200, 404, 404, 404, 403, 200, 200, 404, 404}},
 	}
 	for _, c := range cases {
 		for i, g := range who {
@@ -247,12 +247,12 @@ func TestPRD021_ApproverResolution(t *testing.T) {
 	if a := p.must(200, "POST", "/api/v1/access-grants/"+uid+"/approve", "", p.pnsapr); a["status"] != "active" {
 		t.Fatalf("namespace group approves unassigned: %v", a)
 	}
-	// GRT-027: unassigned in a namespace without a group is impossible; a product without a group cannot exist
+	// GRT-027: unassigned in a namespace without a group is impossible. MEM-005: a real product may omit approver_group.
 	p.s.db.Exec(`UPDATE namespace SET approver_group=NULL WHERE slug='p'`)
 	if w := p.do("POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","reason":"legacy fix 2","duration_minutes":30}`, p.admin); w.Code != 409 {
 		t.Fatalf("unassigned without any group = %d", w.Code)
 	}
-	p.must(400, "POST", "/api/v1/products", `{"slug":"nogroup","name":"N"}`, p.admin)
+	p.must(201, "POST", "/api/v1/products", `{"slug":"nogroup","name":"N"}`, p.admin)
 	p.must(400, "PATCH", "/api/v1/products/shop", `{"approver_group":""}`, p.admin)
 	p.must(403, "PATCH", "/api/v1/products/shop", `{"approver_group":"x"}`, p.sadm) // PRD-013
 	p.must(200, "PATCH", "/api/v1/products/shop", `{"approver_group":"shop-apr2"}`, p.admin)
@@ -360,12 +360,12 @@ func TestPRD001_006_ProductCRUD(t *testing.T) {
 		t.Fatalf("product operator lists %v", l.Items)
 	}
 	for _, it := range l.Items {
-		if it["slug"] == "other" && it["counts"].(map[string]any)["stacks"] != float64(1) { // visible only via stacks in p? sop has no role there
-			t.Logf("counts %v", it["counts"])
+		if it["slug"] == "other" && it["member"] != false { // MEM-002: sop is not a member of other
+			t.Fatalf("shop operator sees other as %v", it["member"])
 		}
 	}
-	if w := p.do("GET", "/api/v1/products", "", p.none); w.Code != 200 || strings.Contains(w.Body.String(), `"slug"`) {
-		t.Fatalf("outsider lists %s", w.Body)
+	if w := p.do("GET", "/api/v1/products", "", p.none); w.Code != 200 || !strings.Contains(w.Body.String(), `"slug":"shop"`) || strings.Contains(w.Body.String(), `"counts"`) {
+		t.Fatalf("outsider directory %s", w.Body)
 	}
 	shop := jm(p.do("GET", "/api/v1/products/shop", "", p.sop))
 	if c := shop["counts"].(map[string]any); c["applications"] != float64(1) || c["stacks"] != float64(4) || c["prod"] != float64(2) {
@@ -381,7 +381,7 @@ func TestPRD001_006_ProductCRUD(t *testing.T) {
 	p.must(400, "PATCH", "/api/v1/products/unassigned", `{"approver_group":"g"}`, p.admin)
 	// application routes
 	p.must(400, "POST", "/api/v1/products/shop/applications", `{"slug":"bad_slug","name":"X"}`, p.sop)
-	p.must(403, "POST", "/api/v1/products/shop/applications", `{"slug":"x","name":"X"}`, p.pop)
+	p.must(404, "POST", "/api/v1/products/shop/applications", `{"slug":"x","name":"X"}`, p.pop) // MEM-002: not a member
 	p.must(409, "POST", "/api/v1/products/shop/applications", `{"slug":"api","name":"X"}`, p.sop)
 	p.must(201, "POST", "/api/v1/products/shop/applications", `{"slug":"gitops","name":"G","managed_by":"flux","external_ref":"flux/gitops"}`, p.sop)
 	p.must(400, "POST", "/api/v1/products/shop/applications", `{"slug":"g2","name":"G","external_ref":"x"}`, p.sop) // control8 apps have no external_ref
@@ -495,10 +495,7 @@ func TestPRD030_Overview(t *testing.T) {
 		t.Fatalf("totals %v", tot)
 	}
 	p.bind("ov_nv", "nv", "a", "", "viewer")
-	ov = p.must(200, "GET", "/api/v1/products/shop/overview", "", p.user("nv", `["nv"]`)) // namespace viewer: only their cell
-	if cells := ov["applications"].([]any)[0].(map[string]any)["cells"].([]any); len(cells) != 1 {
-		t.Fatalf("namespace viewer sees %d cells", len(cells))
-	}
+	p.must(404, "GET", "/api/v1/products/shop/overview", "", p.user("nv", `["nv"]`)) // MEM-002: a namespace viewer is not a member
 	p.must(404, "GET", "/api/v1/products/shop/overview", "", p.none)
 	// legacy stacks form a column without environment name
 	un := p.must(200, "GET", "/api/v1/products/unassigned/overview", "", p.admin)

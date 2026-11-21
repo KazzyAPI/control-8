@@ -127,7 +127,7 @@ func (s *server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: cookie, Path: "/", HttpOnly: true, Secure: s.secureCookie(), SameSite: http.SameSiteLaxMode, MaxAge: 8 * 3600})
-	p := &auth.Principal{ID: uid, Display: name, AuthMethod: "oidc", Groups: groups}
+	p := &auth.Principal{ID: uid, UserID: uid, Display: name, AuthMethod: "oidc", Groups: groups}
 	s.audit(r, p, "auth.login", "user", uid, "success", map[string]any{"groups": groups})
 	dest := "/"
 	if !s.hasAccess(groups) {
