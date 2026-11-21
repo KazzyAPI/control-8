@@ -3,7 +3,7 @@ import { useState, type ReactNode } from 'react'
 import { Link, NavLink, useLocation } from 'react-router'
 import { get, remaining, useGet, useNow, type S } from '../lib'
 import { applyTheme, isDark, readTheme, THEMES, type Theme } from '../theme'
-import { AsyncBtn, Avatar, Icon, type IconName } from './ui'
+import { AsyncBtn, Avatar, Icon, Mark, type IconName } from './ui'
 
 export type Me = S['Principal']
 
@@ -43,7 +43,7 @@ export function Sidebar({ me, counts }: { me: Me; counts: Counts }) {
   return (
     <nav aria-label="Main" className="bg-base-200 text-base-content min-h-full w-64 flex flex-col border-r border-base-300">
       <Link to="/" className="flex items-center gap-3 px-5 py-4">
-        <span className="grid place-items-center size-10 rounded-box bg-primary text-primary-content"><Icon name="shield" className="size-6" /></span>
+        <Mark className="size-10 text-primary" />
         <span className="leading-tight"><span className="block text-lg font-bold">Control 8</span><span className="block text-xs">The only door onto the cluster</span></span>
       </Link>
       <ul className="menu w-full px-3 gap-1">

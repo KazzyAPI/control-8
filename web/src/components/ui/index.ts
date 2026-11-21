@@ -1,5 +1,6 @@
 // Shared design system. Build every screen from these (daisyUI v5 underneath); never raw tables, buttons or ad-hoc alerts.
 export { Icon, type IconName } from './Icon'
+export { Mark } from './Mark'
 export { Avatar, initials } from './Avatar'
 export { ProfileBadge, StatusBadge, TierBadge, Tip, TONE, type Tone } from './Badges'
 export { Page, PageHeader } from './PageHeader'

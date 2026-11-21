@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { ThemeSwitcher } from '../components/Nav'
 import { useTitle } from '../lib'
-import { Btn, FormField as Field, Icon, Notice } from "../components/ui"
+import { Btn, FormField as Field, Icon, Mark, Notice } from "../components/ui"
 
 // Public sign-in page. The form posts natively to /auth/break-glass (form-encoded; the server redirects to /).
 export default function Login() {
@@ -12,7 +12,7 @@ export default function Login() {
       <div className="absolute top-2 right-2"><ThemeSwitcher /></div>
       <div className="hero-content flex-col lg:flex-row-reverse gap-8 w-full max-w-4xl">
         <div className="text-center lg:text-left">
-          <p className="flex items-center justify-center lg:justify-start gap-2 text-xl font-bold my-0"><Icon name="shield" className="size-7 text-primary" />Control 8</p>
+          <p className="flex items-center justify-center lg:justify-start gap-3 text-xl font-bold my-0"><Mark className="size-8 text-primary" />Control 8</p>
           <h1 className="text-4xl font-bold mt-2">Deploy with a safety net</h1>
           <p className="text-base-content/80">Sign in with your identity provider.</p>
           <Notice tone="warning" className="mt-4">The break-glass password is for emergencies only and every use is audited.</Notice>
