@@ -13,13 +13,14 @@ import (
 	"github.com/KazzyAPI/control-8/internal/store"
 )
 
-func TestHealthReadyRequestID(t *testing.T) { // API-007
+// API-007: the health checks answer without a session, and every answer carries a request id.
+func TestHealthReadyRequestID(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "c.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	h := New(db, slog.New(slog.NewJSONHandler(&buf, nil)), &config.Config{PublicURL: "http://localhost:8000"}, nil, nil)
+	h := New(t.Context(), db, slog.New(slog.NewJSONHandler(&buf, nil)), &config.Config{PublicURL: "http://localhost:8000", EventsReplay: 10}, nil, nil)
 	for _, p := range []string{"/healthz", "/readyz", "/api/v1/nope"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", p, nil))

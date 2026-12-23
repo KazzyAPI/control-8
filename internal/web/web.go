@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// Handler serves files from fsys; unknown GET/HEAD paths get index.html. /api and /auth are never
-// shadowed. Hashed assets are immutable, index.html is no-store.
+// Handler serves the files of fsys. Every other GET or HEAD path gets index.html, except below /api and /auth, which are never shadowed.
+// The names of assets contain a hash, so they are cached for good; index.html is never cached.
 func Handler(fsys fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path

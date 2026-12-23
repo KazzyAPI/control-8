@@ -2,56 +2,80 @@
 package audit
 
 import (
-	"database/sql"
 	"encoding/json"
 	"time"
 
 	"github.com/KazzyAPI/control-8/internal/store"
 )
 
+// Outcomes of an audited action.
+const (
+	Success = "success"
+	Denied  = "denied"
+	Failed  = "failed"
+)
+
+// Event is one entry as the caller describes it. ActorType defaults to system and Outcome to Success.
 type Event struct {
-	ActorType, ActorID, ActorDisplay, AuthMethod string // ActorType defaults to "system"
+	ActorType, ActorID, ActorDisplay, AuthMethod string
 	Namespace, Action, TargetType, TargetID      string
-	Outcome                                      string // defaults to "success"
-	Details                                      map[string]any
+	Outcome                                      string
+	Details                                      Details
 	RequestID                                    string
 }
 
-func nz(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
+// Record is a stored entry and the AuditEvent of the API. Details stay as they were written, because the log is append-only and older
+// entries can hold keys that are no longer used.
+type Record struct {
+	ID           int64           `json:"id"`
+	At           string          `json:"at"`
+	ActorType    string          `json:"actor_type"`
+	ActorID      *string         `json:"actor_id"`
+	ActorDisplay *string         `json:"actor_display"`
+	AuthMethod   *string         `json:"auth_method"`
+	Namespace    *string         `json:"namespace"`
+	Action       string          `json:"action"`
+	TargetType   *string         `json:"target_type"`
+	TargetID     *string         `json:"target_id"`
+	Outcome      string          `json:"outcome"`
+	Details      json.RawMessage `json:"details"`
+	RequestID    *string         `json:"request_id"`
 }
 
-// Write appends one event. Details must already be redacted by the caller (DOM-010).
-func Write(db *sql.DB, e Event) error { _, err := Insert(db, e); return err }
+// Records reads the log.
+var Records = store.Table[Record]{
+	Select: `SELECT id,at,actor_type,actor_id,actor_display,auth_method,namespace_id,action,target_type,target_id,outcome,details,request_id FROM audit_event`,
+	Scan: func(row store.Row) (r Record, err error) {
+		var details string
+		err = row.Scan(&r.ID, &r.At, &r.ActorType, &r.ActorID, &r.ActorDisplay, &r.AuthMethod, &r.Namespace, &r.Action, &r.TargetType,
+			&r.TargetID, &r.Outcome, &details, &r.RequestID)
+		r.Details = json.RawMessage(details)
+		return r, err
+	},
+}
 
-// Insert is Write that also returns the AuditEvent API shape, for the audit.created event (10 catalogue).
-func Insert(db *sql.DB, e Event) (map[string]any, error) {
-	if e.ActorType == "" {
-		e.ActorType = "system"
+// Insert appends one entry and returns it as stored. Details must already be redacted by the caller (DOM-010).
+func Insert(db store.Queryer, e Event) (Record, error) {
+	r := Record{At: store.Ts(time.Now()), ActorType: e.ActorType, ActorID: store.Null(e.ActorID), ActorDisplay: store.Null(e.ActorDisplay),
+		AuthMethod: store.Null(e.AuthMethod), Namespace: store.Null(e.Namespace), Action: e.Action, TargetType: store.Null(e.TargetType),
+		TargetID: store.Null(e.TargetID), Outcome: e.Outcome, RequestID: store.Null(e.RequestID)}
+	if r.ActorType == "" {
+		r.ActorType = "system"
 	}
-	if e.Outcome == "" {
-		e.Outcome = "success"
+	if r.Outcome == "" {
+		r.Outcome = Success
 	}
-	d, _ := json.Marshal(e.Details)
-	if e.Details == nil {
-		d = []byte("{}")
-	}
-	at := store.Ts(time.Now())
-	res, err := db.Exec(`INSERT INTO audit_event(at,actor_type,actor_id,actor_display,auth_method,namespace_id,action,target_type,target_id,outcome,details,request_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, at, e.ActorType, nz(e.ActorID), nz(e.ActorDisplay), nz(e.AuthMethod),
-		nz(e.Namespace), e.Action, nz(e.TargetType), nz(e.TargetID), e.Outcome, string(d), nz(e.RequestID))
+	details, err := json.Marshal(e.Details)
 	if err != nil {
-		return nil, err
+		return Record{}, err
 	}
-	id, _ := res.LastInsertId()
-	det := e.Details
-	if det == nil {
-		det = map[string]any{}
+	r.Details = details
+	res, err := db.Exec(`INSERT INTO audit_event(at,actor_type,actor_id,actor_display,auth_method,namespace_id,action,target_type,target_id,outcome,details,request_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, r.At, r.ActorType, r.ActorID, r.ActorDisplay, r.AuthMethod, r.Namespace, r.Action, r.TargetType,
+		r.TargetID, r.Outcome, string(details), r.RequestID)
+	if err != nil {
+		return Record{}, err
 	}
-	return map[string]any{"id": id, "at": at, "actor_type": e.ActorType, "actor_id": nz(e.ActorID), "actor_display": nz(e.ActorDisplay),
-		"auth_method": nz(e.AuthMethod), "namespace": nz(e.Namespace), "action": e.Action, "target_type": nz(e.TargetType),
-		"target_id": nz(e.TargetID), "outcome": e.Outcome, "details": det, "request_id": nz(e.RequestID)}, nil
+	r.ID, err = res.LastInsertId()
+	return r, err
 }

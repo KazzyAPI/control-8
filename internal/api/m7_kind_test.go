@@ -45,7 +45,7 @@ func TestKindM7_APIApplyEvents(t *testing.T) {
 	var seq []string
 	for len(sub.C) > 0 {
 		if ev := <-sub.C; ev.Type == "deployment.updated" {
-			seq = append(seq, ev.Data.(map[string]any)["status"].(string))
+			seq = append(seq, ev.Data.(Deployment).Status)
 		}
 	}
 	if strings.Join(seq, ",") != "queued,running,succeeded" {

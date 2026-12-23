@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/KazzyAPI/control-8/internal/background"
 	"github.com/KazzyAPI/control-8/internal/inventory"
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
 	k8s "github.com/KazzyAPI/control-8/internal/runtime/kubernetes"
@@ -19,6 +20,7 @@ import (
 
 // M10 acceptance on kind (K8S-063): a pod that never becomes ready fails the as_is deployment within the
 // rollout timeout; a 3-replica rollout reports rising progress; a Job that completes is healthy.
+// It runs on the real clock.
 func TestKindM10_RolloutHealth(t *testing.T) {
 	path := os.Getenv("KUBECONFIG")
 	if path == "" {
@@ -32,7 +34,7 @@ func TestKindM10_RolloutHealth(t *testing.T) {
 	m := newM10(t)
 	drv := k8s.NewDriver(dyn)
 	m.s.drivers = func(string) (rt.Driver, error) { return drv, nil }
-	m.s.now, m.s.tick = time.Now, realTick // real clock against a real cluster
+	m.s.now, m.s.tick = time.Now, background.Ticker
 	m.eng = inventory.New(m.s.db, time.Second)
 	WithInventory(m.eng)(m.s)
 	ctx, cancel := context.WithCancel(context.Background())

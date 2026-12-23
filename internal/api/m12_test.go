@@ -71,6 +71,7 @@ func (m *m12) digestStatus() map[string]any {
 
 // K8S-051, K8S-052, D-46, DOM-009, R-8: a moved tag on a non-prod stack becomes an image update by system
 // (digest_poll trigger, pinned to the new digest), audited, and a viewer gets stack.updated with the update.
+// Then it has converged, and another poll does nothing.
 func TestK8S051_NonProdAutoUpdate(t *testing.T) {
 	m := newM12(t, true)
 	sub, _, _ := m.s.bus.Subscribe(nil)
@@ -102,7 +103,7 @@ func TestK8S051_NonProdAutoUpdate(t *testing.T) {
 	if !saw {
 		t.Fatal("no stack.updated carrying the update")
 	}
-	m.poll() // converged: nothing more to do
+	m.poll()
 	if m.count(`SELECT count(*) FROM deployment WHERE trigger='digest_poll'`) != 1 || len(m.digestStatus()["updates"].([]any)) != 0 {
 		t.Fatal(m.digestStatus())
 	}
@@ -111,6 +112,7 @@ func TestK8S051_NonProdAutoUpdate(t *testing.T) {
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 // D-46, K8S-051: prod is report-only: digest_status.updates + audit, never a revision or deployment.
+// The same update is reported once.
 func TestK8S051_ProdReportsOnly(t *testing.T) {
 	m := newM12(t, true)
 	m.s.db.Exec(`UPDATE target SET environment_tier='prod'`)
@@ -124,17 +126,18 @@ func TestK8S051_ProdReportsOnly(t *testing.T) {
 		m.count(`SELECT count(*) FROM audit_event WHERE action='digest_poll.detected'`) != 1 {
 		t.Fatal("prod must only report")
 	}
-	m.poll() // same update seen again: no second detected event
+	m.poll()
 	if m.count(`SELECT count(*) FROM audit_event WHERE action='digest_poll.detected'`) != 1 {
 		t.Fatal("detected repeated")
 	}
 }
 
 // K8S-051: a digest whose update failed once is not requested again.
+// The new revision was unhealthy and rolled back.
 func TestK8S051_FailedDigestNotRetried(t *testing.T) {
 	m := newM12(t, true)
 	m.push()
-	m.script("bad", "ok") // new revision unhealthy, rolled back
+	m.script("bad", "ok")
 	m.poll()
 	if d := m.stack(); d["desired_revision"] != float64(1) || m.count(`SELECT count(*) FROM deployment WHERE trigger='digest_poll' AND status='failed'`) != 1 {
 		t.Fatal(d)

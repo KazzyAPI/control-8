@@ -18,12 +18,13 @@ func (o *okV) ServerVersion() (*version.Info, error) {
 }
 
 // D-49 read-only /targets, K8S-003 target.status, R-8 delivery to a viewer and not to a roleless user.
+// There is no endpoint to change a target.
 func TestK8S003_TargetsAPIAndEvent(t *testing.T) {
 	e := newEnv(t)
 	admin, _ := e.login()
 	e.s.db.Exec(`INSERT INTO role_binding(id,idp_group,namespace_id,role) VALUES('r1','va','a','viewer')`)
 	v := &okV{}
-	tc := targets.NewChecker([]targets.Spec{{ID: "tgt_1", Name: "home", Kind: "kubernetes", Tier: "non-prod", KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_HOME"}},
+	tc := targets.NewChecker([]targets.Spec{{ID: "tgt_1", Name: "home", Kind: "kubernetes", Tier: "non-prod", KubeRef: targets.KubeRef{KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_HOME"}}},
 		func(targets.Spec) (targets.Versioner, error) { return v, nil })
 	tc.Publish = e.s.publishTarget
 	e.s.targets = tc
@@ -48,7 +49,7 @@ func TestK8S003_TargetsAPIAndEvent(t *testing.T) {
 	if w := e.do("GET", "/api/v1/targets/nope", "", admin); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
-	if w := e.do("POST", "/api/v1/targets", `{}`, admin); w.Code == 200 || w.Code == 201 { // no write endpoint
+	if w := e.do("POST", "/api/v1/targets", `{}`, admin); w.Code == 200 || w.Code == 201 {
 		t.Fatal(w.Code)
 	}
 	if w := e.do("GET", "/api/v1/targets", "", nil); w.Code != 401 {

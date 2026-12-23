@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,8 +19,8 @@ import (
 // FieldManager is the only field manager Control 8 writes with (K8S-000).
 const FieldManager = "control-8"
 
-// Applier is the one server-side-apply call, isolated so tests can record it (the fake dynamic
-// client has no real SSA). Implementations must never force (K8S-043).
+// Applier is the one server-side-apply call. It is separate because the fake dynamic client has no real server-side apply, so tests
+// record the calls instead. An implementation must never force (K8S-043).
 type Applier interface {
 	Apply(ctx context.Context, gvr schema.GroupVersionResource, ns, name string, data []byte, dryRun bool) error
 }
@@ -38,54 +37,24 @@ func (a dynApplier) Apply(ctx context.Context, gvr schema.GroupVersionResource, 
 	return err
 }
 
-// Driver is the Kubernetes runtime.Driver (08 Apply section). All cluster writes in Control 8 live here.
+// Driver is the Kubernetes runtime.Driver (08, Apply). Every cluster write of Control 8 is one of its methods.
 type Driver struct {
 	dyn dynamic.Interface
 	ssa Applier
 }
 
-func NewDriver(dyn dynamic.Interface) *Driver { return &Driver{dyn: dyn, ssa: dynApplier{dyn}} }
-
 var _ rt.Driver = (*Driver)(nil)
 
-// kinds maps each K8S-021 kind to its resource and the apiVersion used to list and delete it.
-var kinds = map[string]struct{ resource, apiVersion string }{
-	"ServiceAccount": {"serviceaccounts", "v1"}, "ConfigMap": {"configmaps", "v1"}, "PersistentVolumeClaim": {"persistentvolumeclaims", "v1"},
-	"Service": {"services", "v1"}, "NetworkPolicy": {"networkpolicies", "networking.k8s.io/v1"},
-	"Deployment": {"deployments", "apps/v1"}, "StatefulSet": {"statefulsets", "apps/v1"}, "DaemonSet": {"daemonsets", "apps/v1"},
-	"Job": {"jobs", "batch/v1"}, "CronJob": {"cronjobs", "batch/v1"},
-	"HorizontalPodAutoscaler": {"horizontalpodautoscalers", "autoscaling/v2"}, "PodDisruptionBudget": {"poddisruptionbudgets", "policy/v1"},
-	"Ingress": {"ingresses", "networking.k8s.io/v1"},
-}
+// NewDriver returns a driver for the cluster behind dyn.
+func NewDriver(dyn dynamic.Interface) *Driver { return &Driver{dyn: dyn, ssa: dynApplier{dyn}} }
 
-// applyOrder is the 08 kind order.
-var applyOrder = []string{"ServiceAccount", "ConfigMap", "PersistentVolumeClaim", "Service", "NetworkPolicy",
-	"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "HorizontalPodAutoscaler", "PodDisruptionBudget", "Ingress"}
-
-var nsGVR = schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
-
-func gvrFor(kind, apiVersion string) (schema.GroupVersionResource, error) {
-	k, ok := kinds[kind]
-	if !ok {
-		return schema.GroupVersionResource{}, &rt.Error{Code: "invalid_manifests", Detail: "kind " + kind + " is not allowed"}
-	}
-	gv, err := schema.ParseGroupVersion(apiVersion)
-	if err != nil {
-		return schema.GroupVersionResource{}, &rt.Error{Code: "invalid_manifests", Detail: "bad apiVersion " + apiVersion}
-	}
-	return gv.WithResource(k.resource), nil
-}
-
-func gvrOf(o map[string]any) (schema.GroupVersionResource, error) {
-	return gvrFor(Kind(o), str(o, "apiVersion"))
-}
-
-// classify maps a client error to the stable codes of 08 "Failure modes".
+// classify maps a client error to the stable codes of 08, Failure modes. The text of a conflict names the other field managers
+// (K8S-043).
 func classify(err error, verb, what string) error {
 	switch {
 	case err == nil:
 		return nil
-	case apierrors.IsConflict(err): // SSA field conflict: the message names the conflicting managers (K8S-043)
+	case apierrors.IsConflict(err):
 		return &rt.Error{Code: "ownership_conflict", Detail: what + ": " + err.Error()}
 	case apierrors.IsForbidden(err):
 		return &rt.Error{Code: "forbidden_by_rbac", Detail: verb + " " + what}
@@ -101,68 +70,82 @@ func isArgo(o *unstructured.Unstructured) bool {
 	return inst || track
 }
 
-// Precheck is read-only: it GETs every object (K8S-041/042) and only then dry-runs the apply of each
-// (K8S-043 validation). Any problem refuses the whole plan before a single write.
-func (d *Driver) Precheck(ctx context.Context, p rt.Plan) error {
-	for _, o := range p.Objects {
-		gvr, err := gvrOf(o)
-		if err != nil {
-			return err
-		}
-		name := Name(o)
-		cur, err := d.dyn.Resource(gvr).Namespace(p.Stack.Namespace).Get(ctx, str(o, "metadata", "name"), metav1.GetOptions{})
-		switch {
-		case apierrors.IsNotFound(err):
-			continue
-		case err != nil:
-			return classify(err, "get", name)
-		case isArgo(cur): // even when it also carries our labels (K8S-042)
-			return &rt.Error{Code: "argo_managed", Detail: name + " is managed by Argo CD"}
-		case cur.GetLabels()["control-8/stack"] != p.Stack.ID:
-			return &rt.Error{Code: "ownership_conflict", Detail: name + " exists and is not owned by this stack"}
-		}
+// live reads the object that has the name of o; nil when there is none.
+func (d *Driver) live(ctx context.Context, ns string, o rt.Object) (*unstructured.Unstructured, error) {
+	gvr, err := gvrOf(o)
+	if err != nil {
+		return nil, err
 	}
-	// A missing namespace means no dry-run is possible without writing; Apply dry-runs after creating it.
-	if _, err := d.dyn.Resource(nsGVR).Get(ctx, p.Stack.Namespace, metav1.GetOptions{}); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return classify(err, "get", "Namespace/"+p.Stack.Namespace)
+	cur, err := d.dyn.Resource(gvr).Namespace(ns).Get(ctx, Str(o, "metadata", "name"), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
 	}
-	return d.each(ctx, p, true)
+	return cur, classify(err, "get", Name(o))
 }
 
-// each server-side applies (or dry-runs) every object in kind order, never forcing.
-func (d *Driver) each(ctx context.Context, p rt.Plan, dry bool) error {
-	for _, o := range ordered(p.Objects) {
-		gvr, err := gvrOf(o)
-		if err != nil {
+// Precheck only reads: it looks at every object (K8S-041, K8S-042) and then dry-runs the apply of each (K8S-043), so any problem
+// refuses the whole plan before the first write. An object that Argo CD manages is refused even when it also has our labels. A dry run
+// needs the namespace; when that is missing, Apply does it after creating the namespace.
+func (d *Driver) Precheck(ctx context.Context, p rt.Plan) error {
+	for _, o := range p.Objects {
+		cur, err := d.live(ctx, p.Stack.Namespace, o)
+		switch {
+		case err != nil:
 			return err
+		case cur == nil:
+			continue
+		case isArgo(cur):
+			return &rt.Error{Code: "argo_managed", Detail: Name(o) + " is managed by Argo CD"}
+		case cur.GetLabels()[stackLabel] != p.Stack.ID:
+			return &rt.Error{Code: "ownership_conflict", Detail: Name(o) + " exists and is not owned by this stack"}
 		}
-		data, _ := json.Marshal(o)
-		if err := d.ssa.Apply(ctx, gvr, p.Stack.Namespace, str(o, "metadata", "name"), data, dry); err != nil {
-			return classify(err, "apply", Name(o))
+	}
+	exists, err := d.NamespaceExists(ctx, p.Stack.Namespace)
+	if err != nil || !exists {
+		return err
+	}
+	return d.dryRun(ctx, p)
+}
+
+func (d *Driver) dryRun(ctx context.Context, p rt.Plan) error {
+	for _, o := range ordered(p.Objects) {
+		if err := d.write(ctx, p.Stack.Namespace, o, true); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func ordered(objs []map[string]any) []map[string]any {
-	out := slices.Clone(objs)
-	slices.SortStableFunc(out, func(a, b map[string]any) int {
-		return slices.Index(applyOrder, Kind(a)) - slices.Index(applyOrder, Kind(b))
-	})
-	return out
+// write server-side applies one object, or only tries to. It never forces.
+func (d *Driver) write(ctx context.Context, ns string, o rt.Object, dryRun bool) error {
+	gvr, err := gvrOf(o)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(o)
+	if err != nil {
+		return &rt.Error{Code: "invalid_manifests", Detail: Name(o) + ": " + err.Error()}
+	}
+	return classify(d.ssa.Apply(ctx, gvr, ns, Str(o, "metadata", "name"), data, dryRun), "apply", Name(o))
 }
 
-// ensureNamespace creates the Kubernetes namespace if missing (K8S-011); an existing one is used as-is.
-func (d *Driver) ensureNamespace(ctx context.Context, name string) (created bool, err error) {
-	_, err = d.dyn.Resource(nsGVR).Get(ctx, name, metav1.GetOptions{})
-	if !apierrors.IsNotFound(err) {
-		return false, classify(err, "get", "Namespace/"+name)
+// NamespaceExists only reads.
+func (d *Driver) NamespaceExists(ctx context.Context, name string) (bool, error) {
+	_, err := d.dyn.Resource(nsGVR).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
 	}
-	ns := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": name,
-		"labels": map[string]any{"app.kubernetes.io/managed-by": "control-8", "control-8/namespace": name}}}}
+	return err == nil, classify(err, "get", "Namespace/"+name)
+}
+
+// ensureNamespace creates the Kubernetes namespace when it is missing (K8S-011). An existing one is used as it is.
+func (d *Driver) ensureNamespace(ctx context.Context, name string) (created bool, err error) {
+	if exists, err := d.NamespaceExists(ctx, name); err != nil || exists {
+		return false, err
+	}
+	ns := &unstructured.Unstructured{Object: rt.Object{"apiVersion": "v1", "kind": "Namespace"}}
+	ns.SetName(name)
+	ns.SetLabels(map[string]string{managedByLabel: "control-8", "control-8/namespace": name})
 	_, err = d.dyn.Resource(nsGVR).Create(ctx, ns, metav1.CreateOptions{FieldManager: FieldManager})
 	if apierrors.IsAlreadyExists(err) {
 		return false, nil
@@ -170,22 +153,21 @@ func (d *Driver) ensureNamespace(ctx context.Context, name string) (created bool
 	return err == nil, classify(err, "create", "Namespace/"+name)
 }
 
+// Apply writes the plan in kind order. In a namespace it had to create, it dry-runs everything first.
 func (d *Driver) Apply(ctx context.Context, p rt.Plan) (string, error) {
+	var out strings.Builder
 	created, err := d.ensureNamespace(ctx, p.Stack.Namespace)
 	if err != nil {
 		return "", err
 	}
 	if created {
-		if err := d.each(ctx, p, true); err != nil {
-			return "namespace " + p.Stack.Namespace + " created\n", err
+		fmt.Fprintf(&out, "namespace %s created\n", p.Stack.Namespace)
+		if err := d.dryRun(ctx, p); err != nil {
+			return out.String(), err
 		}
 	}
-	var out strings.Builder
-	if created {
-		fmt.Fprintf(&out, "namespace %s created\n", p.Stack.Namespace)
-	}
 	for _, o := range ordered(p.Objects) {
-		if err := d.each(ctx, rt.Plan{Stack: p.Stack, Objects: []map[string]any{o}}, false); err != nil {
+		if err := d.write(ctx, p.Stack.Namespace, o, false); err != nil {
 			return out.String(), err
 		}
 		fmt.Fprintf(&out, "applied %s\n", Name(o))
@@ -193,6 +175,7 @@ func (d *Driver) Apply(ctx context.Context, p rt.Plan) (string, error) {
 	return out.String(), nil
 }
 
+// Prune deletes what the stack has and the plan does not.
 func (d *Driver) Prune(ctx context.Context, p rt.Plan) (string, error) {
 	keep := map[string]bool{}
 	for _, o := range p.Objects {
@@ -201,33 +184,34 @@ func (d *Driver) Prune(ctx context.Context, p rt.Plan) (string, error) {
 	return d.sweep(ctx, p.Stack, keep)
 }
 
+// Teardown deletes everything the stack has.
 func (d *Driver) Teardown(ctx context.Context, s rt.Stack) (string, error) {
 	return d.sweep(ctx, s, nil)
 }
 
-// sweep lists the stack's labelled objects of every K8S-021 kind and deletes those not in keep
-// (background propagation). PVCs are only reported, never deleted (D-37); Argo-owned objects are skipped (K8S-042).
+// sweep deletes the stack's labelled objects that are not in keep, in the background. PVCs are only reported (D-37) and objects of
+// Argo CD are left alone (K8S-042). A kind that this cluster does not serve is skipped.
 func (d *Driver) sweep(ctx context.Context, s rt.Stack, keep map[string]bool) (string, error) {
 	var out strings.Builder
-	for _, kind := range applyOrder {
-		gv, _ := schema.ParseGroupVersion(kinds[kind].apiVersion)
-		res := d.dyn.Resource(gv.WithResource(kinds[kind].resource)).Namespace(s.Namespace)
-		list, err := res.List(ctx, metav1.ListOptions{LabelSelector: "control-8/stack=" + s.ID})
-		if apierrors.IsNotFound(err) { // kind not served by this cluster
+	background := metav1.DeletePropagationBackground
+	for _, k := range kinds {
+		res := d.dyn.Resource(k.gvr()).Namespace(s.Namespace)
+		list, err := res.List(ctx, metav1.ListOptions{LabelSelector: stackLabel + "=" + s.ID})
+		if apierrors.IsNotFound(err) {
 			continue
 		} else if err != nil {
-			return out.String(), classify(err, "list", kind)
+			return out.String(), classify(err, "list", k.name)
 		}
 		for i := range list.Items {
 			o := &list.Items[i]
-			name := kind + "/" + o.GetName()
+			name := k.name + "/" + o.GetName()
 			switch {
 			case keep[name] || isArgo(o):
-			case kind == "PersistentVolumeClaim":
+			case k.name == "PersistentVolumeClaim":
 				fmt.Fprintf(&out, "kept %s\n", name)
 			default:
-				bg := metav1.DeletePropagationBackground
-				if err := res.Delete(ctx, o.GetName(), metav1.DeleteOptions{PropagationPolicy: &bg}); err != nil && !apierrors.IsNotFound(err) {
+				err := res.Delete(ctx, o.GetName(), metav1.DeleteOptions{PropagationPolicy: &background})
+				if err != nil && !apierrors.IsNotFound(err) {
 					return out.String(), classify(err, "delete", name)
 				}
 				fmt.Fprintf(&out, "deleted %s\n", name)

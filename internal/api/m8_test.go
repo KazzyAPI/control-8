@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,12 +24,14 @@ type m8 struct {
 	clk    *atomic.Int64
 }
 
+// advance moves the clock. The sessions of the test outlive it.
 func (m *m8) advance(d time.Duration) {
 	m.clk.Add(int64(d))
-	m.s.db.Exec(`UPDATE session SET expires_at='9999-01-01T00:00:00.000Z'`) // sessions must outlive the fake clock
+	m.s.db.Exec(`UPDATE session SET expires_at='9999-01-01T00:00:00.000Z'`)
 }
 
 // newM8: namespace a on a prod target with approver group "apr"; ap approves for a, bp only for b.
+// The app counts as approved for production.
 func newM8(t *testing.T) *m8 {
 	m := &m8{m7: newM7(t), clk: &atomic.Int64{}}
 	m.clk.Store(time.Now().UnixNano())
@@ -39,6 +42,7 @@ func newM8(t *testing.T) *m8 {
 	m.s.db.Exec(`UPDATE namespace SET approver_group='bpr' WHERE slug='b'`)
 	m.ap, m.bp = m.user("ap", `["apr"]`), m.user("bp", `["bpr"]`)
 	m.revision(cm)
+	m.s.db.Exec(`UPDATE asset SET prod_promoted=1`)
 	return m
 }
 
@@ -86,10 +90,13 @@ func (m *m8) auditHas(action, sub string) bool {
 }
 
 // GRT-010, 011, 014, 020, 021, 022, 025, 027, 024: request/approve rules and a deploy under a grant.
+// Nobody approves their own request, and neither do another group, a break-glass session or somebody without a role (GRT-020). The
+// deployment and its audit entry name the grant (GRT-014), which covers one place and one person. The requester may revoke it and an
+// outsider may not (GRT-024); after that nothing new is deployed. A refusal needs a note and makes room for a new request.
 func TestGRT_RequestApproveDeploy(t *testing.T) {
 	m := newM8(t)
 	c, b := m.prodDeploy(m.op, "1")
-	if c != 403 || !strings.Contains(b, `"grant_required"`) || !strings.Contains(b, `"scope"`) { // GRT-011
+	if c != 403 || !strings.Contains(b, `"grant_required"`) || !strings.Contains(b, `"scope"`) {
 		t.Fatalf("%d %s", c, b)
 	}
 	for name, tc := range map[string]struct {
@@ -109,7 +116,7 @@ func TestGRT_RequestApproveDeploy(t *testing.T) {
 			t.Errorf("%s = %d want %d", name, c, tc.want)
 		}
 	}
-	m.s.db.Exec(`UPDATE namespace SET approver_group=NULL WHERE slug='a'`) // GRT-027
+	m.s.db.Exec(`UPDATE namespace SET approver_group=NULL WHERE slug='a'`)
 	if c, _ := m.grantReq(m.op, body("60")); c != 409 {
 		t.Fatalf("no approver_group = %d", c)
 	}
@@ -120,10 +127,9 @@ func TestGRT_RequestApproveDeploy(t *testing.T) {
 		t.Fatalf("%d %v", c, g)
 	}
 	id := g["id"].(string)
-	if c, _ := m.grantReq(m.op, body("30")); c != 409 { // GRT-021
+	if c, _ := m.grantReq(m.op, body("30")); c != 409 {
 		t.Fatalf("second open grant = %d", c)
 	}
-	// GRT-020: self-approval, wrong group, break-glass, viewer-of-nothing
 	m.s.db.Exec(`UPDATE "user" SET groups='["oa","apr"]' WHERE id='usr_oa'`)
 	if c, _ := m.act(m.op, id, "approve", ""); c != 403 {
 		t.Fatalf("self approve = %d", c)
@@ -137,7 +143,7 @@ func TestGRT_RequestApproveDeploy(t *testing.T) {
 	if m.audits("access_grant.approve", "denied") < 5 {
 		t.Fatal("denied approvals not audited")
 	}
-	if c, _ := m.act(m.ap, id, "approve", `{"duration_minutes":300}`); c != 400 { // GRT-025
+	if c, _ := m.act(m.ap, id, "approve", `{"duration_minutes":300}`); c != 400 {
 		t.Fatalf("lengthen = %d", c)
 	}
 	c, g = m.act(m.ap, id, "approve", `{"duration_minutes":30,"note":"ok"}`)
@@ -149,20 +155,22 @@ func TestGRT_RequestApproveDeploy(t *testing.T) {
 		t.Fatalf("re-approve = %d", c)
 	}
 
-	// deploy under the grant: GRT-014 grant_id on deployment and audit
 	c, b = m.prodDeploy(m.op, "1")
-	if c != 202 || !strings.Contains(b, id) {
+	if c != 202 || !strings.Contains(b, id) || !strings.Contains(b, `"pending_approval"`) {
 		t.Fatalf("%d %s", c, b)
+	}
+	var filed map[string]any
+	json.Unmarshal([]byte(b), &filed)
+	if w := m.do("POST", "/api/v1/deployments/"+filed["id"].(string)+"/approve", "", m.admin); w.Code != 200 {
+		t.Fatalf("second person %d %s", w.Code, w.Body)
 	}
 	m.s.wg.Wait()
 	if !m.auditHas("deployment.request", id) || !m.auditHas("deployment.run", id) {
 		t.Fatal("grant_id missing from audit")
 	}
-	// the grant is scoped: the other namespace's stack is unaffected, other users still refused
 	if c, _ := m.prodDeploy(m.aa, "1"); c != 403 {
 		t.Fatalf("aa without grant = %d", c)
 	}
-	// GRT-024: revoke by outsider no, by requester yes (reason required); revoked grant stops new deploys
 	if c, _ := m.act(m.other, id, "revoke", `{"reason":"x"}`); c != 404 {
 		t.Fatalf("outsider revoke = %d", c)
 	}
@@ -178,7 +186,6 @@ func TestGRT_RequestApproveDeploy(t *testing.T) {
 	if c, _ := m.act(m.op, id, "revoke", `{"reason":"again"}`); c != 409 {
 		t.Fatalf("re-revoke = %d", c)
 	}
-	// deny needs a note; a denied grant frees the scope
 	_, g = m.grantReq(m.op, body("60"))
 	if c, _ := m.act(m.ap, g["id"].(string), "deny", `{}`); c != 400 {
 		t.Fatalf("deny without note = %d", c)
@@ -192,13 +199,15 @@ func TestGRT_RequestApproveDeploy(t *testing.T) {
 }
 
 // GRT-023 (computed on read, sweeper persists + audits as system), GRT-021 after expiry, GRT-026.
+// An expired grant that the sweeper has not reached yet does not block a new request. A request nobody decides on for 24 hours expires.
+// Rows are kept (GRT-026).
 func TestGRT023_StatusClockAndSweeper(t *testing.T) {
 	m := newM8(t)
 	start := m.s.now().Add(time.Hour).UTC().Format(time.RFC3339)
 	_, g := m.grantReq(m.op, strings.Replace(body("30"), "}", `,"starts_at":"`+start+`"}`, 1))
 	id := g["id"].(string)
 	c, g := m.act(m.ap, id, "approve", "")
-	if c != 200 || g["status"] != "approved" { // future start
+	if c != 200 || g["status"] != "approved" {
 		t.Fatalf("%d %v", c, g)
 	}
 	if c, _ := m.prodDeploy(m.op, "1"); c != 403 {
@@ -219,7 +228,7 @@ func TestGRT023_StatusClockAndSweeper(t *testing.T) {
 		t.Fatalf("persisted early: %s", persisted)
 	}
 	m.s.sweep()
-	m.s.sweep() // idempotent
+	m.s.sweep()
 	if m.audits("access_grant.activate", "success") != 1 {
 		t.Fatal("activate not audited once")
 	}
@@ -242,18 +251,16 @@ func TestGRT023_StatusClockAndSweeper(t *testing.T) {
 	if c, _ := m.act(m.op, id, "revoke", `{"reason":"late"}`); c != 409 {
 		t.Fatalf("revoke expired = %d", c)
 	}
-	// an unswept expired grant does not block a new request
 	m.grant(m.op, "15")
 	m.advance(20 * time.Minute)
 	if c, _ := m.grantReq(m.op, body("15")); c != 201 {
 		t.Fatalf("request after unswept expiry = %d", c)
 	}
-	// undecided for 24 h -> expired
 	m.advance(25 * time.Hour)
 	m.s.sweep()
 	var n int
 	m.s.db.QueryRow(`SELECT count(*) FROM access_grant`).Scan(&n)
-	if n != 3 || m.audits("access_grant.expire", "success") != 3 { // GRT-026: rows stay
+	if n != 3 || m.audits("access_grant.expire", "success") != 3 {
 		t.Fatalf("grants %d expire audits %d", n, m.audits("access_grant.expire", "success"))
 	}
 }
@@ -273,6 +280,9 @@ func TestGRT012_013_WorkerRecheck(t *testing.T) {
 	}
 	var d map[string]any
 	json.Unmarshal([]byte(b), &d)
+	if w := m.do("POST", "/api/v1/deployments/"+d["id"].(string)+"/approve", "", m.admin); w.Code != 200 {
+		t.Fatalf("second person %d %s", w.Code, w.Body)
+	}
 	m.advance(16 * time.Minute)
 	mu.Unlock()
 	m.s.wg.Wait()
@@ -283,11 +293,13 @@ func TestGRT012_013_WorkerRecheck(t *testing.T) {
 	if m.audits("deployment.run", "failed") != 1 {
 		t.Fatal("not audited")
 	}
-	// expires mid-apply: the rollout completes
 	m.grant(m.op, "15")
 	m.drv.gate = make(chan struct{})
 	_, b = m.prodDeploy(m.op, "1")
 	json.Unmarshal([]byte(b), &d)
+	if w := m.do("POST", "/api/v1/deployments/"+d["id"].(string)+"/approve", "", m.admin); w.Code != 200 {
+		t.Fatalf("second person %d %s", w.Code, w.Body)
+	}
 	for i := 0; i < 200 && m.get(d["id"].(string))["status"] != "running"; i++ {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -303,8 +315,14 @@ func TestGRT012_013_WorkerRecheck(t *testing.T) {
 func TestGRT016_BreakGlassBypass(t *testing.T) {
 	m := newM8(t)
 	c, b := m.prodDeploy(m.admin, "1")
-	if c != 202 || !strings.Contains(b, `"grant_bypass":"break_glass"`) {
+	if c != 202 || !strings.Contains(b, `"grant_bypass":"break_glass"`) || !strings.Contains(b, `"pending_approval"`) {
 		t.Fatalf("%d %s", c, b)
+	}
+	var filed map[string]any
+	json.Unmarshal([]byte(b), &filed)
+	m.grant(m.aa, "30")
+	if w := m.do("POST", "/api/v1/deployments/"+filed["id"].(string)+"/approve", "", m.aa); w.Code != 200 {
+		t.Fatalf("second person %d %s", w.Code, w.Body)
 	}
 	m.s.wg.Wait()
 	if !m.auditHas("deployment.request", "break_glass") || !m.auditHas("deployment.run", "break_glass") {
@@ -317,6 +335,7 @@ func TestGRT016_BreakGlassBypass(t *testing.T) {
 }
 
 // GRT-010, 015, 020: the approver of a prod deployment needs a grant too; tokens use the owner's grants and cannot approve grants.
+// Whoever approves a change to a protected database holds a grant too.
 func TestGRT015_TokensAndDeploymentApproval(t *testing.T) {
 	m := newM8(t)
 	plain, hash := auth.GenToken()
@@ -325,7 +344,7 @@ func TestGRT015_TokensAndDeploymentApproval(t *testing.T) {
 	if c, _ := m.prodDeploy(tok, "1"); c != 403 {
 		t.Fatalf("token without owner grant = %d", c)
 	}
-	m.grant(m.op, "60") // the owner's grant
+	m.grant(m.op, "60")
 	if c, b := m.prodDeploy(tok, "1"); c != 202 {
 		t.Fatalf("token with owner grant = %d %s", c, b)
 	}
@@ -334,7 +353,6 @@ func TestGRT015_TokensAndDeploymentApproval(t *testing.T) {
 	if c, _ := m.act(tok, g["id"].(string), "approve", ""); c != 403 {
 		t.Fatalf("token approve = %d", c)
 	}
-	// protected-DB deployment needs a second admin who also holds a grant
 	m.revision(pg)
 	c, b := m.prodDeploy(m.op, "2")
 	var d map[string]any
@@ -359,6 +377,7 @@ func TestGRT015_TokensAndDeploymentApproval(t *testing.T) {
 }
 
 // 10 filter + R-8: the approver and requester are told, a third user is not; listing visibility.
+// /me lists the grants that are active.
 func TestGRT_EventsAndListVisibility(t *testing.T) {
 	m := newM8(t)
 	sub, _, _ := m.s.bus.Subscribe(nil)
@@ -366,9 +385,9 @@ func TestGRT_EventsAndListVisibility(t *testing.T) {
 	var seen []string
 	for len(sub.C) > 0 {
 		if ev := <-sub.C; ev.Type == "access_grant.updated" {
-			seen = append(seen, ev.Data.(map[string]any)["status"].(string))
+			seen = append(seen, ev.Data.(Grant).Status)
 			for who, want := range map[string]bool{
-				"requester": m.s.visible(&auth.Principal{ID: "usr_oa", Groups: []string{"oa"}}, ev),
+				"requester": m.s.visible(&auth.Principal{ID: "usr_oa", UserID: "usr_oa", Groups: []string{"oa"}}, ev),
 				"approver":  m.s.visible(&auth.Principal{ID: "usr_ap", Groups: []string{"apr"}}, ev),
 				"other-ns":  m.s.visible(&auth.Principal{ID: "usr_bp", Groups: []string{"bpr"}}, ev),
 				"third":     m.s.visible(&auth.Principal{ID: "usr_zz", Groups: []string{"va"}}, ev),
@@ -400,12 +419,13 @@ func TestGRT_EventsAndListVisibility(t *testing.T) {
 	if m.do("GET", "/api/v1/access-grants/"+id, "", m.bp).Code != 404 || m.do("GET", "/api/v1/access-grants/"+id, "", m.ap).Code != 200 {
 		t.Fatal("get visibility")
 	}
-	if !strings.Contains(list(m.op, "/api/v1/me"), id) { // active_grants
+	if !strings.Contains(list(m.op, "/api/v1/me"), id) {
 		t.Fatal("/me active_grants")
 	}
 }
 
 // GRT-040, GRT-041: signed webhooks for requested/approved/expired; retries then webhook.failed.
+// Deliveries run side by side, so their order is not promised.
 func TestGRT040_041_Webhook(t *testing.T) {
 	m := newM8(t)
 	var mu sync.Mutex
@@ -437,13 +457,33 @@ func TestGRT040_041_Webhook(t *testing.T) {
 	m.advance(16 * time.Minute)
 	m.s.sweep()
 	m.s.wg.Wait()
-	if strings.Join(events, ",") != "access_grant.requested,access_grant.approved,access_grant.expired" {
+	slices.Sort(events)
+	if strings.Join(events, ",") != "access_grant.approved,access_grant.expired,access_grant.requested" {
 		t.Fatalf("%v", events)
 	}
 	fail, events = true, nil
 	m.grantReq(m.op, body("15"))
 	m.s.wg.Wait()
-	if len(events) != 3 || m.audits("webhook.failed", "failed") != 1 { // 3 attempts, then audited
+	if len(events) != 3 || m.audits("webhook.failed", "failed") != 1 {
 		t.Fatalf("attempts %d, failed audits %d", len(events), m.audits("webhook.failed", "failed"))
+	}
+}
+
+// D-153: a prod apply is filed and waits. The requester cannot approve it.
+func TestD153_ProdDeployNeedsAnotherPerson(t *testing.T) {
+	m := newM8(t)
+	c, b := m.prodDeploy(m.admin, "1")
+	if c != 202 || !strings.Contains(b, `"pending_approval"`) || !strings.Contains(b, `"grant_bypass":"break_glass"`) {
+		t.Fatalf("request = %d %s", c, b)
+	}
+	var d map[string]any
+	json.Unmarshal([]byte(b), &d)
+	id := d["id"].(string)
+	if w := m.do("POST", "/api/v1/deployments/"+id+"/approve", "", m.admin); w.Code != 403 || !strings.Contains(w.Body.String(), "self_approval") {
+		t.Fatalf("self approve = %d %s", w.Code, w.Body)
+	}
+	m.grant(m.aa, "30")
+	if w := m.do("POST", "/api/v1/deployments/"+id+"/approve", "", m.aa); w.Code != 200 || !strings.Contains(w.Body.String(), `"queued"`) {
+		t.Fatalf("other person = %d %s", w.Code, w.Body)
 	}
 }

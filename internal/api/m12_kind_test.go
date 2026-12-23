@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/KazzyAPI/control-8/internal/background"
 	"github.com/KazzyAPI/control-8/internal/digest"
 	"github.com/KazzyAPI/control-8/internal/inventory"
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
@@ -25,6 +26,7 @@ import (
 // "registry" answers with the real digest of pause:3.10 (a tag cannot be pushed to a public registry, D-85), so
 // the poll sees a new digest, system requests the image update, and the pod runs the new image. Flipping the
 // target to prod then only reports. Needs the network for registry.k8s.io lookups.
+// After the update the desired revision is pinned to the new digest, so there is nothing left to update.
 func TestKindM12_DigestPoll(t *testing.T) {
 	path := os.Getenv("KUBECONFIG")
 	if path == "" {
@@ -42,7 +44,7 @@ func TestKindM12_DigestPoll(t *testing.T) {
 	m := newM10(t)
 	drv := k8s.NewDriver(dyn)
 	m.s.drivers = func(string) (rt.Driver, error) { return drv, nil }
-	m.s.now, m.s.tick = time.Now, realTick
+	m.s.now, m.s.tick = time.Now, background.Ticker
 	m.eng = inventory.New(m.s.db, time.Second)
 	WithInventory(m.eng)(m.s)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -77,7 +79,7 @@ func TestKindM12_DigestPoll(t *testing.T) {
 	}
 	m.s.db.Exec(`UPDATE target SET environment_tier='prod'`)
 	m.s.db.Exec(`UPDATE revision SET digest_poll=1`)
-	p.Poll(ctx) // desired is now pinned to the "new" digest, so nothing is available: still no new deployment
+	p.Poll(ctx)
 	if m.count2(`SELECT count(*) FROM deployment WHERE trigger='digest_poll'`) != 1 {
 		t.Fatal("prod must not auto-apply")
 	}

@@ -6,6 +6,8 @@ import (
 	"testing/fstest"
 )
 
+// UI-005: pages of the app, the sign-in page (D-103) included, get index.html and are not stored. Files with a hash in their name are
+// kept forever. The paths of the server are never hidden by a page.
 func TestHandler(t *testing.T) {
 	fsys := fstest.MapFS{
 		"index.html":    {Data: []byte("<html>spa</html>")},
@@ -17,11 +19,11 @@ func TestHandler(t *testing.T) {
 		code         int
 		cache        string
 	}{
-		{"GET", "/", 200, "no-store"},                                         // UI-005
-		{"GET", "/login", 200, "no-store"},                                    // SPA sign-in route (D-103)
-		{"GET", "/n/shop/s/web", 200, "no-store"},                             // deep link falls back
-		{"GET", "/assets/a-1.js", 200, "public, max-age=31536000, immutable"}, // hashed asset
-		{"GET", "/api/v1/nope", 404, ""},                                      // never shadowed
+		{"GET", "/", 200, "no-store"},
+		{"GET", "/login", 200, "no-store"},
+		{"GET", "/n/shop/s/web", 200, "no-store"},
+		{"GET", "/assets/a-1.js", 200, "public, max-age=31536000, immutable"},
+		{"GET", "/api/v1/nope", 404, ""},
 		{"GET", "/auth/nope", 404, ""},
 		{"POST", "/n/shop", 404, ""},
 	}

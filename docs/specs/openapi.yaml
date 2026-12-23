@@ -22,6 +22,7 @@ tags:
   - {name: audit}
   - {name: products, description: 'M17+ (12-products.md)'}
   - {name: migrations, description: 'M17b (12-products.md)'}
+  - {name: gitops, description: 'Application repository (14-releases-and-gitops.md)'}
   - {name: discovery, description: 'M19+ (11-discovery.md)'}
   - {name: findings, description: 'M20 (11-discovery.md)'}
   - {name: parachute, description: Docker track (later)}
@@ -41,10 +42,12 @@ paths:
         '200': {description: Event stream, content: {text/event-stream: {schema: {$ref: '#/components/schemas/Event'}}}}
         '401': {$ref: '#/components/responses/Problem'}
         '429': {$ref: '#/components/responses/Problem'}
+  /sign-in:
+    get: {tags: [meta], operationId: getSignInOptions, security: [], description: 'How people sign in here. Works without a session, because the login page needs it (AUTH-009)', responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/SignInOptions'}}}}}}
   /me:
     get: {tags: [meta], operationId: getMe, responses: {'200': {description: Principal, content: {application/json: {schema: {$ref: '#/components/schemas/Principal'}}}}}}
   /inventory:
-    get: {tags: [stacks], operationId: getInventory, parameters: [{name: product, in: query, schema: {type: string}, description: 'M17c/CTX-004: filter to one product'}], responses: {'200': {description: All visible stacks, content: {application/json: {schema: {$ref: '#/components/schemas/StackList'}}}}}}
+    get: {tags: [stacks], operationId: getInventory, parameters: [{name: product, in: query, schema: {type: string}, description: 'M17c/CTX-004: filter to one product'}, {$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: All visible stacks, content: {application/json: {schema: {$ref: '#/components/schemas/StackList'}}}}}}
 
   /targets:
     get: {tags: [targets], operationId: listTargets, description: 'Read-only; targets are defined in C8_TARGETS (D-49)', responses: {'200': {description: Targets, content: {application/json: {schema: {$ref: '#/components/schemas/TargetList'}}}}}}
@@ -67,7 +70,7 @@ paths:
 
   /namespaces/{ns}/assets:
     parameters: [{$ref: '#/components/parameters/ns'}]
-    get: {tags: [assets], operationId: listAssets, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AssetList'}}}}}}
+    get: {tags: [assets], operationId: listAssets, parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AssetList'}}}}}}
     post: {tags: [assets], operationId: createAsset, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AssetCreate'}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Asset'}}}}}}
   /namespaces/{ns}/assets/{asset}:
     parameters: [{$ref: '#/components/parameters/ns'}, {name: asset, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
@@ -77,7 +80,7 @@ paths:
 
   /namespaces/{ns}/stacks:
     parameters: [{$ref: '#/components/parameters/ns'}]
-    get: {tags: [stacks], operationId: listStacks, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StackList'}}}}}}
+    get: {tags: [stacks], operationId: listStacks, parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StackList'}}}}}}
     post:
       tags: [stacks]
       operationId: createStack
@@ -94,7 +97,7 @@ paths:
       responses: {'204': {description: Draft deleted}, '202': {description: Teardown deployment, content: {application/json: {schema: {$ref: '#/components/schemas/Deployment'}}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}
   /namespaces/{ns}/stacks/{stack}/revisions:
     parameters: [{$ref: '#/components/parameters/ns'}, {$ref: '#/components/parameters/stack'}]
-    get: {tags: [stacks], operationId: listRevisions, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RevisionList'}}}}}}
+    get: {tags: [stacks], operationId: listRevisions, parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RevisionList'}}}}}}
     post:
       tags: [stacks]
       operationId: createRevision
@@ -108,7 +111,7 @@ paths:
     get: {tags: [stacks], operationId: diffRevision, responses: {'200': {description: Unified diff, content: {text/plain: {schema: {type: string}}}}}}
   /namespaces/{ns}/stacks/{stack}/deployments:
     parameters: [{$ref: '#/components/parameters/ns'}, {$ref: '#/components/parameters/stack'}]
-    get: {tags: [deployments], operationId: listDeployments, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DeploymentList'}}}}}}
+    get: {tags: [deployments], operationId: listDeployments, parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DeploymentList'}}}}}}
     post:
       tags: [deployments]
       operationId: requestDeployment
@@ -138,7 +141,7 @@ paths:
         '503': {$ref: '#/components/responses/Problem'}
   /namespaces/{ns}/stacks/{stack}/services:
     parameters: [{$ref: '#/components/parameters/ns'}, {$ref: '#/components/parameters/stack'}]
-    get: {tags: [stacks], operationId: listServices, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Service'}}}}}}}}}
+    get: {tags: [stacks], operationId: listServices, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/Service'}}}}}}}}}
 
   /namespaces/{ns}/stacks/{stack}/plans:
     x-milestone: M17e
@@ -153,6 +156,13 @@ paths:
     x-milestone: M17e
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {tags: [deployments], operationId: getDeployPlan, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DeployPlan'}}}}, '404': {$ref: '#/components/responses/Problem'}}}
+  /deployments:
+    get:
+      tags: [deployments]
+      operationId: listCurrentDeployments
+      description: The newest deployment of every stack the caller can see, and older ones that still wait for approval, newest first (API-010).
+      parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DeploymentList'}}}}}
   /deployments/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {tags: [deployments], operationId: getDeployment, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Deployment'}}}}}}
@@ -185,7 +195,7 @@ paths:
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AccessGrantCreate'}}}}
       responses: {'201': {description: Requested, content: {application/json: {schema: {$ref: '#/components/schemas/AccessGrant'}}}}, '400': {$ref: '#/components/responses/Problem'}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}
   /access-grants/mine:
-    get: {tags: [access-grants], operationId: listMyAccessGrants, responses: {'200': {description: Caller's grants, content: {application/json: {schema: {$ref: '#/components/schemas/AccessGrantList'}}}}}}
+    get: {tags: [access-grants], operationId: listMyAccessGrants, parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: Caller's grants, content: {application/json: {schema: {$ref: '#/components/schemas/AccessGrantList'}}}}}}
   /access-grants/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     get: {tags: [access-grants], operationId: getAccessGrant, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AccessGrant'}}}}, '404': {$ref: '#/components/responses/Problem'}}}
@@ -204,25 +214,32 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     post: {tags: [access-grants], operationId: revokeAccessGrant, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [reason], additionalProperties: false, properties: {reason: {type: string, minLength: 1, maxLength: 500}}}}}}, responses: {'200': {description: Revoked, content: {application/json: {schema: {$ref: '#/components/schemas/AccessGrant'}}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}}
 
+  /gitops:
+    get:
+      tags: [gitops]
+      operationId: getGitops
+      description: Last sync of the application repository (D-160), limited to products the caller can see
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/GitStatus'}}}}}
+
   /policies/global:
     get: {tags: [policy], operationId: getGlobalPolicy, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
-    put: {tags: [policy], operationId: putGlobalPolicy, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
+    put: {tags: [policy], operationId: putGlobalPolicy, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRulesInput'}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
   /namespaces/{ns}/policy:
     parameters: [{$ref: '#/components/parameters/ns'}]
     get: {tags: [policy], operationId: getNamespacePolicy, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
-    put: {tags: [policy], operationId: putNamespacePolicy, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
+    put: {tags: [policy], operationId: putNamespacePolicy, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRulesInput'}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
   /namespaces/{ns}/policy/effective:
     parameters: [{$ref: '#/components/parameters/ns'}]
     get: {tags: [policy], operationId: getEffectivePolicy, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PolicyRules'}}}}}}
 
   /role-bindings:
-    get: {tags: [access], operationId: listRoleBindings, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/RoleBinding'}}}}}}}}}
+    get: {tags: [access], operationId: listRoleBindings, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/RoleBinding'}}}}}}}}}
     post: {tags: [access], operationId: createRoleBinding, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RoleBindingCreate'}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/RoleBinding'}}}}}}
   /role-bindings/{id}:
     parameters: [{$ref: '#/components/parameters/id'}]
     delete: {tags: [access], operationId: deleteRoleBinding, responses: {'204': {description: Deleted}}}
   /tokens:
-    get: {tags: [access], operationId: listTokens, description: 'Configured static tokens (C8_TOKENS), metadata only. No create/revoke in v1.', responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Token'}}}}}}}}}
+    get: {tags: [access], operationId: listTokens, description: 'Configured static tokens (C8_TOKENS), metadata only. No create/revoke in v1.', responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/Token'}}}}}}}}}
 
   /audit:
     get:
@@ -252,13 +269,21 @@ paths:
     delete: {tags: [products], operationId: deleteProduct, responses: {'204': {description: Deleted}, '409': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/applications:
     parameters: [{$ref: '#/components/parameters/product'}]
-    get: {tags: [products], operationId: listApplications, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AssetList'}}}}}}
+    get: {tags: [products], operationId: listApplications, parameters: [{$ref: '#/components/parameters/limit'}, {$ref: '#/components/parameters/cursor'}], responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AssetList'}}}}}}
     post: {tags: [products], operationId: createApplication, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AssetCreate'}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Asset'}}}}, '409': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/applications/{app}:
     parameters: [{$ref: '#/components/parameters/product'}, {name: app, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
     get: {tags: [products], operationId: getApplication, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Asset'}}}}}}
     patch: {tags: [products], operationId: updateApplication, description: 'product field = reassign (global_admin, PRD-004)', requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AssetUpdate'}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Asset'}}}}}}
     delete: {tags: [products], operationId: deleteApplication, responses: {'204': {description: Deleted}, '409': {$ref: '#/components/responses/Problem'}}}
+  /products/{product}/applications/{app}/promote:
+    parameters: [{$ref: '#/components/parameters/product'}, {name: app, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
+    post:
+      tags: [products]
+      operationId: promoteApplication
+      description: 'D-152: approve this application for production. Idempotent. Operator. Reason required.'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [reason], additionalProperties: false, properties: {reason: {type: string}}}}}}
+      responses: {'200': {description: Approved, content: {application/json: {schema: {$ref: '#/components/schemas/Asset'}}}}, '400': {$ref: '#/components/responses/Problem'}, '403': {$ref: '#/components/responses/Problem'}}
   /products/{product}/applications/{app}/stacks:
     parameters: [{$ref: '#/components/parameters/product'}, {name: app, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
     post:
@@ -266,9 +291,22 @@ paths:
       operationId: placeApplication
       requestBody: {required: true, content: {application/json: {schema: {type: object, required: [environment], additionalProperties: false, properties: {environment: {$ref: '#/components/schemas/Slug'}, slug: {$ref: '#/components/schemas/Slug'}}}}}}
       responses: {'201': {description: Draft stack, content: {application/json: {schema: {$ref: '#/components/schemas/Stack'}}}}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}
+  /products/{product}/applications/{app}/environments/{env}/release:
+    parameters: [{$ref: '#/components/parameters/product'}, {name: app, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}, {name: env, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
+    get:
+      tags: [products]
+      operationId: getRelease
+      description: 'GIT-021: where the newest version stands. Viewer, or a pipeline listed in app.yaml.'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Release'}}}}, '401': {$ref: '#/components/responses/Problem'}, '404': {$ref: '#/components/responses/Problem'}}
+    put:
+      tags: [products]
+      operationId: releaseVersion
+      description: 'GIT-021, PIPE-001: release a version of an app whose YAML leaves the image tag out. Operator, or a GitHub Actions identity token (Bearer) of a pipeline listed in app.yaml. Goes the same way as a merge. Codes: access_level, version_in_git, not_in_git, invalid_version, unknown_environment, git_not_read, app_yaml_invalid.'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [version], additionalProperties: false, properties: {version: {type: string, description: Image tag; latest is refused}}}}}}
+      responses: {'202': {description: Accepted, content: {application/json: {schema: {$ref: '#/components/schemas/Release'}}}}, '400': {$ref: '#/components/responses/Problem'}, '401': {$ref: '#/components/responses/Problem'}, '403': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}, '422': {$ref: '#/components/responses/Problem'}}
   /products/{product}/environments:
     parameters: [{$ref: '#/components/parameters/product'}]
-    get: {tags: [products], operationId: listEnvironments, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Environment'}}}}}}}}}
+    get: {tags: [products], operationId: listEnvironments, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/Environment'}}}}}}}}}
     post: {tags: [products], operationId: createEnvironment, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/EnvironmentCreate'}}}}, responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Environment'}}}}, '400': {$ref: '#/components/responses/Problem'}, '409': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/environments/{env}:
     parameters: [{$ref: '#/components/parameters/product'}, {name: env, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
@@ -280,14 +318,14 @@ paths:
     get: {tags: [products], operationId: getProductOverview, responses: {'200': {description: Matrix, content: {application/json: {schema: {$ref: '#/components/schemas/ProductOverview'}}}}}}
   /products/{product}/members:
     parameters: [{$ref: '#/components/parameters/product'}]
-    get: {tags: [products], operationId: listProductMembers, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/ProductMember'}}}}}}}}}
+    get: {tags: [products], operationId: listProductMembers, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/ProductMember'}}}}}}}}}
   /products/{product}/members/{user}:
     parameters: [{$ref: '#/components/parameters/product'}, {name: user, in: path, required: true, schema: {type: string}}]
     put: {tags: [products], operationId: setProductMember, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [role], additionalProperties: false, properties: {role: {$ref: '#/components/schemas/Role'}}}}}}, responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ProductMember'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
     delete: {tags: [products], operationId: removeProductMember, responses: {'204': {description: Removed}, '403': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/owners:
     parameters: [{$ref: '#/components/parameters/product'}]
-    get: {tags: [products], operationId: listProductOwners, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/User'}}}}}}}}}
+    get: {tags: [products], operationId: listProductOwners, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/User'}}}}}}}}}
     post: {tags: [products], operationId: addProductOwner, requestBody: {required: true, content: {application/json: {schema: {type: object, required: [user], additionalProperties: false, properties: {user: {type: string}}}}}}, responses: {'201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /products/{product}/owners/{user}:
     parameters: [{$ref: '#/components/parameters/product'}, {name: user, in: path, required: true, schema: {type: string}}]
@@ -308,7 +346,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/id'}]
     post: {tags: [products], operationId: cancelAccessRequest, responses: {'200': {description: Cancelled, content: {application/json: {schema: {$ref: '#/components/schemas/AccessRequest'}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /users:
-    get: {tags: [access], operationId: searchUsers, parameters: [{name: q, in: query, required: true, schema: {type: string, minLength: 2}}, {$ref: '#/components/parameters/limit'}], responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/User'}}}}}}}, '403': {$ref: '#/components/responses/Problem'}}}
+    get: {tags: [access], operationId: searchUsers, parameters: [{name: q, in: query, required: true, schema: {type: string, minLength: 2}}, {$ref: '#/components/parameters/limit'}], responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/User'}}}}}}}, '403': {$ref: '#/components/responses/Problem'}}}
   /migrations/dry-run:
     x-milestone: M17b
     post: {tags: [migrations], operationId: dryRunMigration, requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MigrationInput'}}}}, responses: {'200': {description: Plan (not stored), content: {application/json: {schema: {$ref: '#/components/schemas/MigrationPlan'}}}}, '400': {$ref: '#/components/responses/Problem'}, '403': {$ref: '#/components/responses/Problem'}}}
@@ -340,7 +378,7 @@ paths:
   /targets/{target}/discovery/namespaces:
     x-milestone: M19
     parameters: [{name: target, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}]
-    get: {tags: [discovery], operationId: listDiscoveredNamespaces, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/DiscoveredNamespace'}}}}}}}}}
+    get: {tags: [discovery], operationId: listDiscoveredNamespaces, responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/DiscoveredNamespace'}}}}}}}}}
   /targets/{target}/namespace-mappings/{k8s_ns}:
     x-milestone: M19
     parameters: [{name: target, in: path, required: true, schema: {$ref: '#/components/schemas/Slug'}}, {name: k8s_ns, in: path, required: true, schema: {type: string}}]
@@ -458,7 +496,7 @@ paths:
     post: {tags: [parachute], operationId: releaseParachuteFreeze, responses: {'200': {description: Released, content: {application/json: {schema: {type: object, properties: {transactions: {type: array, items: {type: string}}}}}}}, '404': {$ref: '#/components/responses/Problem'}, '503': {$ref: '#/components/responses/Problem'}}}
   /parachute/status:
     x-milestone: docker
-    get: {tags: [parachute], operationId: getParachuteStatus, responses: {'200': {description: Last polled parachute.status/v1 document (filtered), content: {application/json: {schema: {type: object}}}}}}
+    get: {tags: [parachute], operationId: getParachuteStatus, responses: {'200': {description: Last polled parachute.status/v1 document (filtered), content: {application/json: {schema: {type: object, additionalProperties: true}}}}}}
   /parachute/cycles:
     x-milestone: docker
     post: {tags: [parachute], operationId: triggerParachuteCycle, responses: {'202': {description: Started, content: {application/json: {schema: {$ref: '#/components/schemas/CycleJob'}}}}, '409': {$ref: '#/components/responses/Problem'}, '503': {$ref: '#/components/responses/Problem'}}}
@@ -491,38 +529,103 @@ components:
     GrantStatus: {type: string, enum: [requested, approved, denied, active, expired, revoked]}
     Problem:
       type: object
-      required: [type, title, status, code]
+      required: [type, title, status, detail, code]
       properties:
         type: {type: string}
         title: {type: string}
         status: {type: integer}
         detail: {type: string}
         code: {type: string}
-        violations: {type: array, items: {$ref: '#/components/schemas/Violation'}}
-        scope: {type: object, description: 'grant_required only', properties: {target: {type: string}, namespace: {type: string}, product: {type: string, description: M17}, environment: {type: [string, 'null'], description: M17}}}
-        approvers: {type: object, description: 'grant_required (M17c, GRT-030)', properties: {owners: {type: array, items: {type: string}}, group: {type: [string, 'null']}}}
-        pending_grant: {type: [object, 'null'], description: 'grant_required: caller''s requested/approved grant, if any', properties: {id: {type: string}, status: {type: string}}}
-        request_url: {type: [string, 'null'], description: 'grant_required / not_a_member: where to request access'}
-    Violation: {type: object, required: [rule, message], properties: {rule: {type: string}, service: {type: [string, 'null'], description: 'Kind/name or compose service'}, message: {type: string}}}
+        violations: {type: array, items: {$ref: '#/components/schemas/Violation'}, x-milestone: M17e}
+        scope: {type: object, required: [target, namespace, product, environment], description: 'grant_required only', properties: {target: {type: string}, namespace: {type: string}, product: {type: string, description: M17}, environment: {type: [string, 'null'], description: M17}}}
+        approvers: {type: array, items: {type: string}, description: 'grant_required (M17c, GRT-030): the names of the owners, and the approver group'}
+        pending_grant: {type: object, required: [id, status], description: 'grant_required: caller''s requested/approved grant, if any', properties: {id: {type: string}, status: {type: string}}}
+        request_url: {type: string, description: 'grant_required: where to request access'}
+        checks: {type: array, items: {$ref: '#/components/schemas/ReleaseCheck'}, description: 'image_vulnerable, image_not_pinned, scan_unavailable: how far the release checks got'}
+        path: {type: string, description: 'git_managed: folder in the application repository'}
+        url: {type: string, description: 'git_managed: that folder on the Git host'}
+    ReleaseCheck:
+      type: object
+      required: [name, status, detail]
+      description: One automatic prod release check (D-158)
+      properties:
+        name: {type: string, enum: [policy, pinned, scan, rollback]}
+        status: {type: string, enum: [passed, failed, exception, skipped]}
+        detail: {type: string}
+        images: {type: array, items: {type: object, required: [image, critical, high, medium, low, unknown, blocking], properties: {image: {type: string}, critical: {type: integer}, high: {type: integer}, medium: {type: integer}, low: {type: integer}, unknown: {type: integer}, blocking: {type: integer, description: Findings at or above block_severity}}}}
+    ReleaseMode: {type: string, enum: [approval, automatic], description: 'approval = grant and a second person; automatic = a prod release runs when every check passes'}
+    Release:
+      type: object
+      required: [environment, version, revision, status, message, deployment_id, deployment_status]
+      properties:
+        environment: {type: string}
+        version: {type: [string, 'null']}
+        revision: {type: [integer, 'null']}
+        status: {type: [string, 'null'], enum: [synced, waiting, blocked, locked, failed, held, null]}
+        message: {type: [string, 'null']}
+        deployment_id: {type: [string, 'null']}
+        deployment_status: {type: [string, 'null']}
+    GitState:
+      type: object
+      required: [path, revision, status, message, version]
+      description: Set while Git owns the stack
+      properties:
+        path: {type: [string, 'null']}
+        revision: {type: [integer, 'null']}
+        status: {type: [string, 'null'], enum: [synced, waiting, blocked, locked, failed, held, null], description: 'locked: prod, and accessLevel in app.yaml is not prod (GIT-020)'}
+        message: {type: [string, 'null']}
+        version: {type: [string, 'null'], description: 'GIT-021: the released version; empty = none yet; null = the tag in the YAML decides'}
+    GitStatus:
+      type: object
+      required: [enabled, web_url, commit, synced_at, error, items]
+      properties:
+        enabled: {type: boolean}
+        web_url: {type: [string, 'null']}
+        commit: {type: [string, 'null'], description: 'Last commit read, also when it holds no app yet'}
+        synced_at: {type: [string, 'null']}
+        error: {type: [string, 'null'], description: Why the repository could not be read; everything stays as it was}
+        items:
+          type: array
+          items:
+            type: object
+            required: [product, application, path, error, environments]
+            properties:
+              product: {type: string}
+              application: {type: string}
+              path: {type: string}
+              error: {type: [string, 'null']}
+              environments: {type: array, items: {type: object, required: [environment, environment_tier, namespace, stack, revision, status, message], properties: {environment: {type: string}, environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}, namespace: {type: string}, stack: {type: string}, revision: {type: [integer, 'null']}, status: {type: [string, 'null'], enum: [synced, waiting, blocked, locked, failed, held, null]}, message: {type: [string, 'null']}}}}
+    Violation: {type: object, required: [rule, message], properties: {rule: {type: string}, service: {type: string, description: 'Kind/name'}, message: {type: string}}}
+    SignInOptions:
+      type: object
+      required: [provider, callback_url, break_glass, problem]
+      properties:
+        provider: {type: [string, 'null'], description: 'What people sign in with, for example Google (C8_OIDC_NAME); null when company sign-in is not set up'}
+        callback_url: {type: string, description: The address to register at the provider}
+        break_glass: {type: boolean, description: Whether there is an emergency password}
+        problem: {type: [string, 'null'], description: 'For a global admin: why nobody can sign in with the provider now. Null for everybody else'}
     Principal:
       type: object
+      required: [id, display_name, auth_method, global_admin, subject, csrf_token, approver_for, approver_for_products, memberships, owner_of, pending_requests, approval_queue_count, break_glass_until, namespaces, active_grants]
       properties:
         id: {type: string}
         display_name: {type: string}
         auth_method: {type: string, enum: [oidc, break_glass, token]}
         global_admin: {type: boolean}
+        subject: {type: [string, 'null'], description: 'How the sign-in provider knows the caller; `owner_sub` in C8_TOKENS. Null for break-glass and tokens'}
         csrf_token: {type: [string, 'null'], description: 'Cookie sessions only; send as X-CSRF-Token on mutations'}
         approver_for: {type: array, items: {type: string}, description: 'Namespace slugs whose approver_group the user is in (fallback for unassigned apps since M17)'}
         approver_for_products: {type: array, items: {type: string}, description: 'M17: product slugs whose approver_group the user is in; M17c: products where the user is in the approver set (owner or group)'}
-        memberships: {type: array, description: M17c, items: {type: object, properties: {product: {type: string}, role: {$ref: '#/components/schemas/Role'}, via: {type: string, enum: [user, group, owner]}}}}
+        memberships: {type: array, description: M17c, items: {type: object, required: [product, role, via], properties: {product: {type: string}, role: {$ref: '#/components/schemas/Role'}, via: {type: string, enum: [user, group, owner]}}}}
         owner_of: {type: array, items: {type: string}, description: M17c}
-        pending_requests: {type: object, description: M17c, properties: {access: {type: array, items: {$ref: '#/components/schemas/AccessRequest'}}, grants: {type: array, items: {$ref: '#/components/schemas/AccessGrant'}}}}
+        pending_requests: {type: object, required: [access, grants], description: M17c, properties: {access: {type: array, items: {$ref: '#/components/schemas/AccessRequest'}}, grants: {type: array, items: {$ref: '#/components/schemas/AccessGrant'}}}}
         approval_queue_count: {type: integer, description: M17c}
-        namespaces: {type: array, items: {type: object, properties: {slug: {type: string}, role: {$ref: '#/components/schemas/Role'}}}}
+        break_glass_until: {type: [string, 'null'], format: date-time, description: 'For a global admin: when the break-glass session that is open now ends at the latest (AUTH-014). Null for everybody else, and when there is none'}
+        namespaces: {type: array, items: {type: object, required: [slug, role], properties: {slug: {type: string}, role: {$ref: '#/components/schemas/Role'}}}}
         active_grants: {type: array, items: {$ref: '#/components/schemas/AccessGrant'}}
     Target:
       type: object
-      required: [name, kind, environment_tier]
+      required: [id, name, kind, environment_tier, kube_auth, kubeconfig_env, kubeconfig_path, kube_context, server_version, reachable, sync, last_error, last_seen_at]
       properties:
         id: {type: string}
         name: {$ref: '#/components/schemas/Slug'}
@@ -535,20 +638,21 @@ components:
         server_version: {type: [string, 'null']}
         reachable: {type: boolean}
         sync: {type: string, enum: [syncing, watching, polling, down]}
-        discovery: {oneOf: [{$ref: '#/components/schemas/DiscoveryStatus'}, {type: 'null'}], description: M19}
+        discovery: {oneOf: [{$ref: '#/components/schemas/DiscoveryStatus'}, {type: 'null'}], description: M19, x-milestone: M19}
         last_error: {type: [string, 'null']}
         last_seen_at: {type: [string, 'null'], format: date-time}
-        parachute: {type: [object, 'null'], description: 'docker track only', properties: {configured: {type: boolean}, reachable: {type: boolean}, armed: {type: [boolean, 'null']}, polled_at: {type: [string, 'null']}}}
-    TargetList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Target'}}}}
-    Namespace: {type: object, properties: {id: {type: string}, slug: {$ref: '#/components/schemas/Slug'}, display_name: {type: string}, environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}, approver_group: {type: [string, 'null'], description: 'OIDC group of the owning product; its members approve grants'}, description: {type: [string, 'null']}, created_at: {type: string, format: date-time}}}
+        parachute: {type: [object, 'null'], required: [configured, reachable, armed, polled_at], description: 'docker track only', properties: {configured: {type: boolean}, reachable: {type: boolean}, armed: {type: [boolean, 'null']}, polled_at: {type: [string, 'null']}}, x-milestone: docker}
+    TargetList: {type: object, required: [items], properties: {items: {type: array, items: {$ref: '#/components/schemas/Target'}}}}
+    Namespace: {type: object, required: [id, slug, display_name, environment_tier, approver_group, description, created_at], properties: {id: {type: string}, slug: {$ref: '#/components/schemas/Slug'}, display_name: {type: string}, environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}, approver_group: {type: [string, 'null'], description: 'OIDC group of the owning product; its members approve grants'}, description: {type: [string, 'null']}, created_at: {type: string, format: date-time}}}
     NamespaceCreate: {type: object, required: [slug, display_name, environment_tier], additionalProperties: false, description: 'approver_group required when environment_tier=prod', properties: {slug: {$ref: '#/components/schemas/Slug'}, display_name: {type: string}, environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}, approver_group: {type: string}, description: {type: string}}}
     NamespaceUpdate: {type: object, additionalProperties: false, properties: {display_name: {type: string}, description: {type: string}, environment_tier: {$ref: '#/components/schemas/EnvironmentTier', description: global_admin only}, approver_group: {type: string, description: global_admin only}}}
-    NamespaceList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Namespace'}}, next_cursor: {type: [string, 'null']}}}
+    NamespaceList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/Namespace'}}, next_cursor: {type: [string, 'null']}}}
     Asset:
       type: object
+      required: [id, namespace, slug, name, description, owner, image_repo, managed_by, external_url, product, external_ref, prod_promoted, git_path]
       properties:
         id: {type: string}
-        namespace: {type: string}
+        namespace: {type: [string, 'null'], description: 'Its home when it is from before products, otherwise null (PRD-002)'}
         slug: {$ref: '#/components/schemas/Slug'}
         name: {type: string}
         description: {type: [string, 'null']}
@@ -558,18 +662,20 @@ components:
         external_url: {type: [string, 'null']}
         product: {type: string, description: M17}
         external_ref: {type: [string, 'null'], description: 'M17: tool reference (DSC-051)'}
-    AssetCreate: {type: object, required: [slug, name], additionalProperties: false, properties: {slug: {$ref: '#/components/schemas/Slug'}, name: {type: string}, description: {type: string}, owner: {type: string}, image_repo: {type: string}, managed_by: {type: string, enum: [control8, argo, flux, helm, operator, external], default: control8}, external_url: {type: string, format: uri}, product: {type: string, description: 'M17; default unassigned on the legacy namespaced route'}, external_ref: {type: string}}}
-    AssetUpdate: {type: object, additionalProperties: false, properties: {name: {type: string}, description: {type: string}, owner: {type: string}, image_repo: {type: string}, external_url: {type: string, format: uri}, external_ref: {type: string}, product: {type: string, description: 'M17: reassign, global_admin only'}}}
-    AssetList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Asset'}}, next_cursor: {type: [string, 'null']}}}
+        prod_promoted: {type: boolean, description: 'GIT-020: accessLevel is prod in app.yaml. While false, an app from Git is refused in prod. For other apps it is a note (D-152).'}
+        git_path: {type: [string, 'null'], description: 'Folder in the application repository while Git owns this app; edits are 409 git_managed'}
+    AssetCreate: {type: object, required: [slug, name], additionalProperties: false, properties: {slug: {$ref: '#/components/schemas/Slug'}, name: {type: string}, description: {type: string}, owner: {type: string}, image_repo: {type: string, description: 'Image name only, no tag (D-154). Immutable once set.'}, managed_by: {type: string, enum: [control8, argo, flux, helm, operator, external], default: control8}, external_url: {type: string, format: uri}, product: {type: string, description: 'M17; default unassigned on the legacy namespaced route'}, external_ref: {type: string}}}
+    AssetUpdate: {type: object, additionalProperties: false, properties: {name: {type: string}, description: {type: string}, owner: {type: string}, image_repo: {type: string, description: 'Image name only, no tag (D-154). A different name is refused once set.'}, external_url: {type: string, format: uri}, external_ref: {type: string}, product: {type: string, description: 'M17: reassign, global_admin only'}}}
+    AssetList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/Asset'}}, next_cursor: {type: [string, 'null']}}}
     StackCreate: {type: object, required: [slug, asset, target], additionalProperties: false, properties: {slug: {$ref: '#/components/schemas/Slug'}, asset: {$ref: '#/components/schemas/Slug'}, target: {$ref: '#/components/schemas/Slug'}, runtime: {$ref: '#/components/schemas/Runtime', description: 'Defaults to target kind; mismatch = 400'}}}
     Stack:
       type: object
-      required: [id, slug, runtime, environment_tier, state, safety_profile]
+      required: [id, namespace, product, application, environment, slug, asset, target, runtime, environment_tier, k8s_namespace, state, safety_profile, desired_revision, health, rollout_frozen, drift, observed_at, digest_status, services, release_mode, git, logs_url]
       properties:
         id: {type: string}
         namespace: {type: string}
-        product: {type: [string, 'null'], description: M17}
-        application: {type: [string, 'null'], description: 'M17; = asset'}
+        product: {type: string, description: M17}
+        application: {type: string, description: 'M17; = asset'}
         environment: {type: [string, 'null'], description: 'M17; null for legacy stacks'}
         slug: {type: string}
         asset: {type: string}
@@ -577,7 +683,7 @@ components:
         runtime: {$ref: '#/components/schemas/Runtime'}
         environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}
         k8s_namespace: {type: [string, 'null']}
-        compose_project: {type: [string, 'null'], description: docker only}
+        compose_project: {type: [string, 'null'], description: docker only, x-milestone: docker}
         state: {type: string, enum: [draft, active, failed, removed]}
         safety_profile: {oneOf: [{$ref: '#/components/schemas/SafetyProfile'}, {type: 'null'}]}
         desired_revision: {type: [integer, 'null']}
@@ -585,16 +691,20 @@ components:
         rollout_frozen: {type: boolean}
         drift: {type: array, items: {$ref: '#/components/schemas/DriftItem'}}
         observed_at: {type: [string, 'null'], description: 'Last informer recompute; stale while health is unknown (K8S-065)'}
-        digest_status: {type: [object, 'null'], properties: {checked_at: {type: [string, 'null']}, error: {type: [string, 'null']}, updates: {type: array, items: {type: object, properties: {workload: {type: string}, container: {type: string}, current: {type: [string, 'null']}, available: {type: string}}}}}}
-        parachute: {oneOf: [{$ref: '#/components/schemas/StackParachute'}, {type: 'null'}], description: docker only}
+        digest_status: {type: [object, 'null'], required: [checked_at, error, updates], properties: {checked_at: {type: string, format: date-time}, error: {type: [string, 'null']}, updates: {type: array, items: {type: object, required: [workload, container, current, available], properties: {workload: {type: string}, container: {type: string}, current: {type: [string, 'null']}, available: {type: string}}}}}}
+        parachute: {oneOf: [{$ref: '#/components/schemas/StackParachute'}, {type: 'null'}], description: docker only, x-milestone: docker}
         services: {type: array, items: {$ref: '#/components/schemas/Service'}}
-    StackList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Stack'}}, next_cursor: {type: [string, 'null']}}}
-    DriftItem: {type: object, required: [kind, message], properties: {kind: {type: string, enum: [service_missing, service_extra, image_mismatch, label_mismatch, parachute_drift]}, service: {type: [string, 'null']}, expected: {type: [string, 'null']}, actual: {type: [string, 'null']}, message: {type: string}}}
+        release_mode: {oneOf: [{$ref: '#/components/schemas/ReleaseMode'}, {type: 'null'}], description: 'null off prod'}
+        git: {oneOf: [{$ref: '#/components/schemas/GitState'}, {type: 'null'}]}
+        logs_url: {type: [string, 'null'], description: 'Where to read its logs (C8_LOGS_URL, D-172)'}
+    StackList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/Stack'}}, next_cursor: {type: [string, 'null']}}}
+    DriftItem: {type: object, required: [kind, service, expected, actual, message], properties: {kind: {type: string, enum: [service_missing, service_extra, image_mismatch, label_mismatch, parachute_drift]}, service: {type: string}, expected: {type: [string, 'null']}, actual: {type: [string, 'null']}, message: {type: string}}}
     Service:
       type: object
+      required: [name, kind, desired_replicas, ready_replicas, state, health, image_ref, image_id, is_database, containers]
       properties:
         name: {type: string, description: 'Kind/name on kubernetes'}
-        kind: {type: [string, 'null']}
+        kind: {type: string}
         desired_replicas: {type: integer}
         ready_replicas: {type: integer}
         state: {type: string, enum: [running, progressing, degraded, restarting, exited, missing]}
@@ -602,8 +712,8 @@ components:
         image_ref: {type: [string, 'null']}
         image_id: {type: [string, 'null']}
         is_database: {type: boolean}
-        containers: {type: array, items: {type: object, properties: {name: {type: string}, image: {type: string}}}}
-        parachute: {oneOf: [{$ref: '#/components/schemas/ServiceParachute'}, {type: 'null'}], description: docker only}
+        containers: {type: array, items: {type: object, required: [name, image], properties: {name: {type: string}, image: {type: string}}}}
+        parachute: {oneOf: [{$ref: '#/components/schemas/ServiceParachute'}, {type: 'null'}], description: docker only, x-milestone: docker}
     ServiceParachute:
       type: object
       properties:
@@ -619,8 +729,8 @@ components:
         stale: {type: boolean}
         armed: {type: [boolean, 'null']}
         frozen: {type: array, items: {type: object, properties: {transaction: {type: string}, snapshot: {type: string}, containers: {type: array, items: {type: string}}}}}
-        last_backup: {type: [object, 'null']}
-        last_restore_verification: {type: [object, 'null']}
+        last_backup: {type: [object, 'null'], additionalProperties: true}
+        last_restore_verification: {type: [object, 'null'], additionalProperties: true}
     SecretRef: {type: object, required: [name, service, host_path, target], additionalProperties: false, properties: {name: {type: string}, service: {type: string}, host_path: {type: string}, target: {type: string}}}
     RevisionCreate:
       type: object
@@ -642,25 +752,28 @@ components:
         service_options: {type: object, additionalProperties: {type: object, additionalProperties: {type: string}}, description: docker track}
     Revision:
       type: object
+      required: [id, number, runtime, safety_profile, origin, git_commit, base_revision, inventory, rollout_timeout_seconds, digest_poll, database_services, policy_result, created_by, created_at]
       properties:
         id: {type: string}
         number: {type: integer}
         runtime: {$ref: '#/components/schemas/Runtime'}
         safety_profile: {$ref: '#/components/schemas/SafetyProfile'}
-        origin: {type: string, enum: [user, image_update, adoption], description: 'adoption from M21'}
+        origin: {type: string, enum: [user, image_update, git, adoption], description: 'adoption from M21'}
+        git_commit: {type: [string, 'null']}
+        hidden_changed: {type: array, items: {type: string}, description: 'Hidden fields that differ from the base revision; names only (RED-008)'}
         base_revision: {type: [integer, 'null']}
-        manifests_input: {type: [string, 'null']}
-        compose_input: {type: [string, 'null']}
-        rendered: {description: 'Object list (kubernetes) or compose JSON (docker)'}
-        inventory: {type: array, items: {type: object, properties: {group: {type: string}, kind: {type: string}, name: {type: string}}}}
-        rollout_timeout_seconds: {type: [integer, 'null']}
+        manifests_input: {type: [string, 'null'], description: 'Sensitive values read __C8_HIDDEN__ (RED-009)'}
+        compose_input: {type: [string, 'null'], x-milestone: docker}
+        rendered: {type: array, items: {type: object, additionalProperties: true}, description: 'The objects as they are applied'}
+        inventory: {type: array, items: {type: object, required: [group, kind, name], properties: {group: {type: string}, kind: {type: string}, name: {type: string}}}}
+        rollout_timeout_seconds: {type: integer}
         digest_poll: {type: boolean}
         database_services: {type: array, items: {type: string}}
         policy_result: {$ref: '#/components/schemas/PolicyResult'}
         created_by: {type: string}
         created_at: {type: string, format: date-time}
-    RevisionList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Revision'}}, next_cursor: {type: [string, 'null']}}}
-    PolicyResult: {type: object, properties: {allowed: {type: boolean}, requires_approval: {type: boolean}, violations: {type: array, items: {$ref: '#/components/schemas/Violation'}}, approval_reasons: {type: array, items: {type: string}}}}
+    RevisionList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/Revision'}}, next_cursor: {type: [string, 'null']}}}
+    PolicyResult: {type: object, required: [allowed, requires_approval, violations, approval_reasons], properties: {allowed: {type: boolean}, requires_approval: {type: boolean}, violations: {type: array, items: {$ref: '#/components/schemas/Violation'}}, approval_reasons: {type: array, items: {type: string}}}}
     DeploymentCreate:
       type: object
       required: [revision, confirm_safety_profile, confirm_environment_tier]
@@ -671,6 +784,7 @@ components:
         confirm_environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}
         reason: {type: string}
         repull: {type: boolean, default: false, description: 'docker as_is only'}
+        scan_exception: {type: string, description: 'Why known vulnerabilities are acceptable; the deployment then waits for a second person'}
         plan: {type: string, description: 'M17e: deploy exactly this stored plan; 409 plan_stale if live state changed (PLN-005)'}
     ImageUpdateCreate:
       type: object
@@ -681,33 +795,41 @@ components:
         container: {type: string}
         image: {type: string, description: 'Same repository; new tag and/or @sha256 digest'}
         reason: {type: string, minLength: 1}
+        scan_exception: {type: string, description: As on DeploymentCreate}
         confirm_environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}
     RolloutStatus:
       type: object
+      required: [state, result, timeout_seconds, rolled_back_to, workloads]
       properties:
         state: {type: string, enum: [pending, waiting, rolling_back, done]}
         result: {type: [string, 'null'], enum: [healthy, failed, rolled_back, rollback_failed, null]}
         timeout_seconds: {type: integer}
         rolled_back_to: {type: [integer, 'null']}
-        workloads: {type: array, items: {type: object, properties: {kind: {type: string}, name: {type: string}, desired: {type: integer}, updated: {type: integer}, ready: {type: integer}, available: {type: integer}, reason: {type: [string, 'null']}}}}
+        workloads: {type: array, items: {type: object, required: [kind, name, desired, updated, ready, available, reason], properties: {kind: {type: string}, name: {type: string}, desired: {type: integer}, updated: {type: integer}, ready: {type: integer}, available: {type: integer}, reason: {type: string, description: 'Empty while nothing is wrong'}}}}
     Deployment:
       type: object
-      required: [id, action, status, runtime, safety_profile, environment_tier]
+      required: [id, namespace, stack, action, product, application, environment, trigger, release_mode, checks, scan_exception, revision, runtime, safety_profile, environment_tier, status, requested_by, requested_by_name, approved_by, approved_by_name, grant_id, grant_bypass, reason, rollout, started_at, finished_at, error]
       properties:
         id: {type: string}
         namespace: {type: string}
         stack: {type: string}
         action: {type: string, enum: [apply, teardown, adopt, release], description: 'adopt/release from M21'}
-        product: {type: [string, 'null'], description: M17}
+        product: {type: string, description: M17}
+        application: {type: string, description: 'Slug of the app'}
         environment: {type: [string, 'null'], description: M17}
-        trigger: {type: string, enum: [manual, image_update, digest_poll]}
+        trigger: {type: string, enum: [manual, image_update, digest_poll, git, pipeline]}
+        release_mode: {oneOf: [{$ref: '#/components/schemas/ReleaseMode'}, {type: 'null'}], description: 'automatic = ran on checks, without a grant'}
+        checks: {type: [array, 'null'], items: {$ref: '#/components/schemas/ReleaseCheck'}}
+        scan_exception: {type: [string, 'null']}
         revision: {type: [integer, 'null']}
         runtime: {$ref: '#/components/schemas/Runtime'}
         safety_profile: {oneOf: [{$ref: '#/components/schemas/SafetyProfile'}, {type: 'null'}]}
         environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}
         status: {type: string, enum: [pending_approval, queued, running, succeeded, failed, rejected, cancelled]}
         requested_by: {type: string}
+        requested_by_name: {type: [string, 'null'], description: 'Display name of the person or token'}
         approved_by: {type: [string, 'null']}
+        approved_by_name: {type: [string, 'null']}
         grant_id: {type: [string, 'null']}
         grant_bypass: {type: [string, 'null'], enum: [break_glass, null]}
         reason: {type: [string, 'null']}
@@ -716,10 +838,10 @@ components:
         finished_at: {type: [string, 'null'], format: date-time}
         error: {type: [string, 'null']}
         output: {type: [string, 'null']}
-        plan: {type: [string, 'null'], description: M17e}
-        steps: {type: array, items: {$ref: '#/components/schemas/DeploymentStep'}, description: 'M17e: ordered checklist (STP-*)'}
-        steps_summary: {type: [object, 'null'], description: M17e, properties: {current: {type: [string, 'null']}, first_failure: {type: [string, 'null']}}}
-    DeploymentList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Deployment'}}, next_cursor: {type: [string, 'null']}}}
+        plan: {type: [string, 'null'], description: M17e, x-milestone: M17e}
+        steps: {type: array, items: {$ref: '#/components/schemas/DeploymentStep'}, description: 'M17e: ordered checklist (STP-*)', x-milestone: M17e}
+        steps_summary: {type: [object, 'null'], required: [current, first_failure], description: M17e, properties: {current: {type: [string, 'null']}, first_failure: {type: [string, 'null']}}, x-milestone: M17e}
+    DeploymentList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/Deployment'}}, next_cursor: {type: [string, 'null']}}}
     AccessGrantCreate:
       type: object
       required: [target, namespace, reason, duration_minutes]
@@ -734,12 +856,15 @@ components:
         starts_at: {type: string, format: date-time, description: 'Optional, at most 7 days ahead'}
     AccessGrant:
       type: object
+      required: [fallback_required, product, environment, id, requester, requester_name, approver_name, target, namespace, environment_tier, reason, ticket_ref, duration_minutes, status, starts_at, expires_at, approver_group, approver, decided_at, decision_note, revoked_by, revoked_at, revoke_reason, created_at]
       properties:
         fallback_required: {type: boolean, description: 'M17c: no approver other than the requester; global_admin decides'}
         product: {type: string, description: 'M17; legacy grants = unassigned'}
         environment: {type: [string, 'null'], description: M17}
         id: {type: string}
         requester: {type: string}
+        requester_name: {type: [string, 'null'], description: 'Display name'}
+        approver_name: {type: [string, 'null'], description: 'Display name'}
         target: {type: string}
         namespace: {type: string}
         environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}
@@ -757,9 +882,9 @@ components:
         revoked_at: {type: [string, 'null'], format: date-time}
         revoke_reason: {type: [string, 'null']}
         created_at: {type: string, format: date-time}
-    AccessGrantList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/AccessGrant'}}, next_cursor: {type: [string, 'null']}}}
-    CycleJob: {type: object, properties: {id: {type: string}, status: {type: string, enum: [running, succeeded, failed, conflict]}, started_at: {type: string}, finished_at: {type: [string, 'null']}, result: {type: [object, 'null']}, error: {type: [string, 'null']}}}
-    PolicyRules:
+    AccessGrantList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/AccessGrant'}}, next_cursor: {type: [string, 'null']}}}
+    CycleJob: {type: object, properties: {id: {type: string}, status: {type: string, enum: [running, succeeded, failed, conflict]}, started_at: {type: string}, finished_at: {type: [string, 'null']}, result: {type: [object, 'null'], additionalProperties: true}, error: {type: [string, 'null']}}}
+    PolicyRulesInput:
       type: object
       additionalProperties: false
       properties:
@@ -771,11 +896,14 @@ components:
         allowed_bind_prefixes: {type: array, items: {type: string}, description: 'Allowed hostPath / bind prefixes; empty = none'}
         allow_privileged: {type: boolean}
         allowed_products: {type: array, items: {type: string}, description: 'M17: products allowed to place apps in this namespace; empty = any'}
-    RoleBinding: {type: object, properties: {id: {type: string}, idp_group: {type: string}, namespace: {type: [string, 'null']}, product: {type: [string, 'null'], description: 'M17; at most one of namespace/product'}, user: {type: [string, 'null'], description: 'M17c: direct product membership (exactly one of idp_group/user)'}, role: {$ref: '#/components/schemas/Role'}}}
-    RoleBindingCreate: {type: object, required: [idp_group, role], additionalProperties: false, properties: {idp_group: {type: string}, namespace: {type: [string, 'null']}, product: {type: [string, 'null'], description: M17}, role: {$ref: '#/components/schemas/Role'}}}
-    Token: {type: object, description: 'From C8_TOKENS; hash never returned', properties: {id: {type: string}, name: {type: string}, owner_sub: {type: string}, owner_resolved: {type: boolean}, namespace: {type: [string, 'null']}, role: {$ref: '#/components/schemas/Role'}, expires_at: {type: string}, last_used_at: {type: [string, 'null']}, revoked_at: {type: [string, 'null']}}}
+        block_severity: {type: string, enum: [any, low, medium, high, critical], default: any, description: 'POL-R17: scan findings at or above this block a prod release'}
+    PolicyRules: {allOf: [{$ref: '#/components/schemas/PolicyRulesInput'}], required: [allowed_registries, allowed_k8s_namespaces, required_labels, protected_db_approval, allowed_safety_profiles, allowed_bind_prefixes, allow_privileged, allowed_products, block_severity], description: 'The rules of an answer are complete'}
+    RoleBinding: {type: object, required: [id, idp_group, namespace, product, user, role], properties: {id: {type: string}, idp_group: {type: string}, namespace: {type: [string, 'null']}, product: {type: [string, 'null'], description: 'M17; at most one of namespace/product'}, user: {type: [string, 'null'], description: 'M17c: direct product membership (exactly one of idp_group/user)'}, role: {$ref: '#/components/schemas/Role'}}}
+    RoleBindingCreate: {type: object, required: [role], additionalProperties: false, properties: {idp_group: {type: string}, user: {type: string, description: 'M17c: direct product membership; exactly one of idp_group/user'}, namespace: {type: [string, 'null']}, product: {type: [string, 'null'], description: M17}, role: {$ref: '#/components/schemas/Role'}}}
+    Token: {type: object, required: [id, name, owner_sub, owner_name, namespace, role, expires_at, last_used_at, revoked_at], description: 'From C8_TOKENS; hash never returned', properties: {id: {type: string}, name: {type: string}, owner_sub: {type: string}, owner_name: {type: [string, 'null'], description: 'Null until the owner has signed in once (AUTH-032); the token does not work before that'}, namespace: {type: [string, 'null']}, role: {$ref: '#/components/schemas/Role'}, expires_at: {type: string}, last_used_at: {type: [string, 'null']}, revoked_at: {type: [string, 'null']}}}
     AuditEvent:
       type: object
+      required: [id, at, actor_type, actor_id, actor_display, auth_method, namespace, action, target_type, target_id, outcome, details, request_id]
       properties:
         id: {type: integer}
         at: {type: string, format: date-time}
@@ -788,12 +916,12 @@ components:
         target_type: {type: [string, 'null']}
         target_id: {type: [string, 'null']}
         outcome: {type: string, enum: [success, denied, failed]}
-        details: {type: object, description: 'Prod-gated actions include grant_id or grant_bypass'}
+        details: {type: object, additionalProperties: true, description: 'Prod-gated actions include grant_id or grant_bypass'}
         request_id: {type: [string, 'null']}
     EventType: {type: string, enum: [stack.updated, stack.removed, revision.created, deployment.updated, deployment.step, access_grant.updated, audit.created, target.status, reset, session.ended, product.updated, product.removed, application.updated, environment.updated, product_access_request.updated, product_membership.updated, migration.plan.created, migration.applied, migration.undone, discovery.updated, discovery.finding], description: 'product.* .. migration.* from M17/M17b; discovery.* from M19/M20'}
     Event:
       type: object
-      required: [type, at, data]
+      required: [type, at, namespace, data]
       properties:
         type: {$ref: '#/components/schemas/EventType'}
         at: {type: string, format: date-time}
@@ -820,35 +948,38 @@ components:
             - {type: object, description: 'reset / session.ended', required: [reason], properties: {reason: {type: string}}}
     Product:
       type: object
+      required: [id, slug, name, description, owner, links, approver_group, tags, builtin, member, my_role, owners, counts]
       properties:
         id: {type: string}
         slug: {$ref: '#/components/schemas/Slug'}
         name: {type: string}
         description: {type: [string, 'null']}
         owner: {type: [string, 'null']}
-        links: {type: array, items: {type: object, properties: {label: {type: string}, url: {type: string, format: uri}}}}
+        links: {type: array, items: {type: object, required: [label, url], properties: {label: {type: string}, url: {type: string, format: uri}}}}
         approver_group: {type: [string, 'null'], description: 'null only for built-in unassigned'}
         tags: {type: array, items: {type: string}}
         builtin: {type: boolean}
-        member: {type: boolean, description: 'M17c: false = directory entry only (MEM-002)'}
+        member: {type: boolean, description: 'Always true since D-166: products the caller is not in are not returned'}
         my_role: {oneOf: [{$ref: '#/components/schemas/Role'}, {type: 'null'}], description: M17c}
-        owners: {type: array, items: {$ref: '#/components/schemas/User'}, description: 'M17c; display names only for directory entries'}
-        counts: {type: object, properties: {applications: {type: integer}, stacks: {type: integer}, prod: {type: integer}, non_prod: {type: integer}, unhealthy: {type: integer}, open_findings: {type: integer}, active_grants: {type: integer}}}
+        owners: {type: array, items: {$ref: '#/components/schemas/User'}, description: 'M17c'}
+        counts: {type: object, required: [applications, stacks, prod, non_prod, unhealthy, open_findings, active_grants], properties: {applications: {type: integer}, stacks: {type: integer}, prod: {type: integer}, non_prod: {type: integer}, unhealthy: {type: integer}, open_findings: {type: integer}, active_grants: {type: integer}}}
     ProductCreate: {type: object, required: [slug, name], additionalProperties: false, description: 'M17c: approver_group optional; creator becomes first owner', properties: {slug: {$ref: '#/components/schemas/Slug'}, name: {type: string}, description: {type: string}, owner: {type: string}, links: {type: array, items: {type: object, properties: {label: {type: string}, url: {type: string, format: uri}}}}, approver_group: {type: string}, tags: {type: array, items: {type: string}, maxItems: 20}}}
     ProductUpdate: {type: object, additionalProperties: false, properties: {name: {type: string}, description: {type: string}, owner: {type: string}, links: {type: array, items: {type: object, properties: {label: {type: string}, url: {type: string, format: uri}}}}, approver_group: {type: string, description: 'M17: global_admin only; M17c: owners'}, tags: {type: array, items: {type: string}, maxItems: 20}}}
-    ProductList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Product'}}, next_cursor: {type: [string, 'null']}}}
-    Environment: {type: object, properties: {id: {type: string}, product: {type: string}, name: {$ref: '#/components/schemas/Slug'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {type: string}, namespace: {type: string}, order: {type: integer}, effective_tier: {$ref: '#/components/schemas/EnvironmentTier'}}}
-    EnvironmentCreate: {type: object, required: [name, tier, target, namespace], additionalProperties: false, properties: {name: {$ref: '#/components/schemas/Slug'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {$ref: '#/components/schemas/Slug'}, namespace: {$ref: '#/components/schemas/Slug'}, order: {type: integer}, confirm_prod: {type: string, description: 'Product slug; required when tier=prod'}}}
-    EnvironmentUpdate: {type: object, additionalProperties: false, properties: {tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {$ref: '#/components/schemas/Slug'}, namespace: {$ref: '#/components/schemas/Slug'}, order: {type: integer}, confirm_prod: {type: string}}}
+    ProductList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/Product'}}, next_cursor: {type: [string, 'null']}}}
+    Environment: {type: object, required: [id, product, name, tier, target, namespace, order, effective_tier, release_mode], properties: {id: {type: string}, product: {type: string}, name: {$ref: '#/components/schemas/Slug'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {type: string}, namespace: {type: string}, order: {type: integer}, effective_tier: {$ref: '#/components/schemas/EnvironmentTier'}, release_mode: {$ref: '#/components/schemas/ReleaseMode'}, deleted: {type: boolean, description: 'Only in the event of a removal'}}}
+    EnvironmentCreate: {type: object, description: 'Without namespace, a product operator adds a non-prod environment and Control 8 creates the namespace <product>-<name> (PRD-048). Naming a namespace, or prod, needs admin.', required: [name, tier, target], additionalProperties: false, properties: {name: {$ref: '#/components/schemas/Slug'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {$ref: '#/components/schemas/Slug'}, namespace: {$ref: '#/components/schemas/Slug'}, order: {type: integer}, confirm_prod: {type: string, description: 'Product slug; required when tier=prod'}}}
+    EnvironmentUpdate: {type: object, additionalProperties: false, properties: {release_mode: {$ref: '#/components/schemas/ReleaseMode', description: 'Turning on automatic needs global_admin and a configured scanner'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {$ref: '#/components/schemas/Slug'}, namespace: {$ref: '#/components/schemas/Slug'}, order: {type: integer}, confirm_prod: {type: string}}}
     ProductOverview:
       type: object
+      required: [product, environments, applications, totals]
       properties:
         product: {$ref: '#/components/schemas/Product'}
-        environments: {type: array, items: {type: object, properties: {name: {type: [string, 'null'], description: 'null = legacy column'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {type: string}, namespace: {type: string}, order: {type: integer}}}}
+        environments: {type: array, items: {type: object, required: [name, tier, target, namespace, order], properties: {name: {type: [string, 'null'], description: 'null = legacy column'}, tier: {$ref: '#/components/schemas/EnvironmentTier'}, target: {type: string}, namespace: {type: string}, order: {type: integer}}}}
         applications:
           type: array
           items:
             type: object
+            required: [slug, name, managed_by, cells]
             properties:
               slug: {type: string}
               name: {type: string}
@@ -857,6 +988,7 @@ components:
                 type: array
                 items:
                   type: object
+                  required: [environment, target, namespace, stack, state, safety_profile, desired_revision, images, health, drift_count, rollout, pending_grants, open_findings]
                   properties:
                     environment: {type: [string, 'null']}
                     target: {type: string}
@@ -865,13 +997,13 @@ components:
                     state: {type: string}
                     safety_profile: {oneOf: [{$ref: '#/components/schemas/SafetyProfile'}, {type: 'null'}]}
                     desired_revision: {type: [integer, 'null']}
-                    images: {type: array, items: {type: object, properties: {container: {type: string}, image: {type: string}, digest: {type: [string, 'null']}}}}
+                    images: {type: array, items: {type: object, required: [container, image, digest], properties: {container: {type: string}, image: {type: string}, digest: {type: [string, 'null']}}}}
                     health: {type: string}
                     drift_count: {type: integer}
-                    rollout: {type: [object, 'null'], properties: {state: {type: string}, result: {type: [string, 'null']}}}
+                    rollout: {type: [object, 'null'], required: [state, result], properties: {state: {type: string}, result: {type: [string, 'null']}}}
                     pending_grants: {type: integer}
                     open_findings: {type: integer}
-        totals: {type: object, additionalProperties: {type: integer}}
+        totals: {type: object, required: [apps, stacks, prod, non_prod, unhealthy, open_findings, active_grants], properties: {apps: {type: integer}, stacks: {type: integer}, prod: {type: integer}, non_prod: {type: integer}, unhealthy: {type: integer}, open_findings: {type: integer}, active_grants: {type: integer}}}
     MigrationInput:
       type: object
       required: [product, environments, assignments]
@@ -939,7 +1071,7 @@ components:
         product: {type: [string, 'null']}
         namespace: {type: [string, 'null']}
         tier: {$ref: '#/components/schemas/EnvironmentTier'}
-        details: {type: object}
+        details: {type: object, additionalProperties: true}
         first_seen: {type: string, format: date-time}
         last_seen: {type: string, format: date-time}
         resolved_at: {type: [string, 'null'], format: date-time}
@@ -976,10 +1108,11 @@ components:
         environment_tier: {$ref: '#/components/schemas/EnvironmentTier'}
         deployment: {type: [string, 'null']}
         expires_at: {type: string, format: date-time}
-    User: {type: object, properties: {id: {type: string}, display_name: {type: string}, email: {type: [string, 'null']}}}
-    ProductMember: {type: object, properties: {user: {$ref: '#/components/schemas/User'}, role: {$ref: '#/components/schemas/Role'}, via: {type: string, enum: [user, group, owner]}, group: {type: [string, 'null']}}}
+    User: {type: object, required: [id, display_name, email], properties: {id: {type: string}, display_name: {type: string}, email: {type: [string, 'null']}}}
+    ProductMember: {type: object, required: [user, role, via, group], properties: {user: {$ref: '#/components/schemas/User'}, role: {$ref: '#/components/schemas/Role'}, via: {type: string, enum: [user, group, owner]}, group: {type: [string, 'null']}}}
     AccessRequest:
       type: object
+      required: [id, product, requester, reason, requested_role, status, fallback_required, decided_by, decided_at, decision_note, granted_role, created_at]
       properties:
         id: {type: string}
         product: {type: string}
@@ -993,7 +1126,7 @@ components:
         decision_note: {type: [string, 'null']}
         granted_role: {type: [string, 'null']}
         created_at: {type: string, format: date-time}
-    AccessRequestList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/AccessRequest'}}, next_cursor: {type: [string, 'null']}}}
+    AccessRequestList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/AccessRequest'}}, next_cursor: {type: [string, 'null']}}}
     DeploymentStep:
       type: object
       properties:
@@ -1005,7 +1138,7 @@ components:
         status: {type: string, enum: [pending, running, succeeded, failed, skipped]}
         started_at: {type: [string, 'null'], format: date-time}
         finished_at: {type: [string, 'null'], format: date-time}
-        detail: {type: object, description: 'Redacted before/after and counts'}
+        detail: {type: object, additionalProperties: true, description: 'Redacted before/after and counts'}
         error_code: {type: [string, 'null']}
         message: {type: [string, 'null']}
         hint: {type: [string, 'null']}
@@ -1041,4 +1174,4 @@ components:
         warnings: {type: array, items: {type: string}}
         created_by: {type: string}
         expires_at: {type: string, format: date-time}
-    AuditList: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/AuditEvent'}}, next_cursor: {type: [string, 'null']}}}
+    AuditList: {type: object, required: [items, next_cursor], properties: {items: {type: array, items: {$ref: '#/components/schemas/AuditEvent'}}, next_cursor: {type: [string, 'null']}}}

@@ -15,12 +15,13 @@ import (
 const imgBody = `{"workload":"Deployment/web","container":"web","image":"%s","reason":"patch","confirm_environment_tier":"non-prod"}`
 
 // script outcomes per Apply call: "ok" = the plan's revision becomes healthy, "bad" = ProgressDeadlineExceeded, "err" = Apply fails.
+// The last outcome repeats.
 func (m *m10) script(out ...string) {
 	var mu sync.Mutex
 	n := 0
 	m.drv.hook = func(p rt.Plan) error {
 		mu.Lock()
-		o := out[min(n, len(out)-1)] // the last outcome repeats
+		o := out[min(n, len(out)-1)]
 		n++
 		mu.Unlock()
 		rev := 0
@@ -144,9 +145,10 @@ func TestK8S053_NoRollbackWithoutManagedPredecessor(t *testing.T) {
 }
 
 // K8S-050, K8S-052, K8S-055, API-003, DOM-009: validation, revision N+1, freeze and admin clear.
+// A draft has no revision to update, and a rollback that failed freezes the stack.
 func TestK8S050_ImageUpdateRules(t *testing.T) {
 	m := newM10(t)
-	if c, _ := m.imageUpdate(m.op, "busybox:1"); c != 409 { // draft stack, no revision
+	if c, _ := m.imageUpdate(m.op, "busybox:1"); c != 409 {
 		t.Fatal(c)
 	}
 	m.firstManaged()
@@ -177,7 +179,6 @@ func TestK8S050_ImageUpdateRules(t *testing.T) {
 	if w := m.do("POST", "/api/v1/namespaces/a/stacks/s1/image-updates", strings.Replace(fmt.Sprintf(imgBody, "busybox:2"), `"patch"`, `""`, 1), m.op); w.Code != 400 {
 		t.Fatal("empty reason", w.Code)
 	}
-	// freeze: rollback also fails
 	m.script("bad", "bad")
 	if c, d := m.imageUpdate(m.op, "busybox:3"); c != 202 || m.rollout(d["id"].(string))["result"] != "rollback_failed" {
 		t.Fatal(c, d)
@@ -196,6 +197,27 @@ func TestK8S050_ImageUpdateRules(t *testing.T) {
 	}
 	if c, _ := m.imageUpdate(m.op, "busybox:5"); c != 202 {
 		t.Fatal("after clear", c)
+	}
+}
+
+// D-154: the image name is set once, and a deploy names a version. latest is refused.
+func TestD154_ImageNameAndVersion(t *testing.T) {
+	m := newM10(t)
+	if w := m.do("POST", "/api/v1/namespaces/a/assets", `{"slug":"api","name":"API","image_repo":"ghcr.io/acme/api:latest"}`, m.op); w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_image") {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := m.do("POST", "/api/v1/namespaces/a/assets", `{"slug":"api","name":"API","image_repo":"ghcr.io/acme/api"}`, m.op); w.Code != 201 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := m.do("PATCH", "/api/v1/namespaces/a/assets/api", `{"image_repo":"ghcr.io/acme/other"}`, m.op); w.Code != 400 || !strings.Contains(w.Body.String(), "image_repo_immutable") {
+		t.Fatal(w.Code, w.Body)
+	}
+	m.firstManaged()
+	if c, d := m.imageUpdate(m.op, "busybox:latest"); c != 400 || d["code"] != "invalid_image" {
+		t.Fatal(c, d)
+	}
+	if c, d := m.imageUpdate(m.op, "busybox"); c != 400 || d["code"] != "invalid_image" {
+		t.Fatal(c, d)
 	}
 }
 

@@ -22,7 +22,7 @@ func TestK8S051_RegistryAuth(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u, p, ok := r.BasicAuth(); !ok || u != "bot" || p != "s3cret" {
 			w.Header().Set("WWW-Authenticate", `Basic realm="r"`)
-			http.Error(w, "denied for s3cret", 401)
+			http.Error(w, "denied for s3cret", http.StatusUnauthorized)
 			return
 		}
 		reg.ServeHTTP(w, r)
@@ -69,9 +69,9 @@ func TestK8S051_ParseRef(t *testing.T) {
 		{"h:5000/a/b", "h:5000/a/b", "latest", "", true},
 		{"a/b@sha256:x", "a/b", "", "sha256:x", false},
 	} {
-		r, tg, p, ok := parseRef(c.in)
-		if r != c.repo || tg != c.tag || p != c.pin || ok != c.ok {
-			t.Errorf("%s -> %s %s %s %v", c.in, r, tg, p, ok)
+		r, ok := followed(c.in)
+		if r.Name != c.repo || r.Tag != c.tag || r.Digest != c.pin || ok != c.ok {
+			t.Errorf("%s -> %+v %v", c.in, r, ok)
 		}
 	}
 }

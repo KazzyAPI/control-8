@@ -19,6 +19,7 @@ func (c cacheStub) Sync() string                    { return "watching" }
 
 // K8S-061, K8S-062, EVT-004, R-8: observed change -> stack.updated with services/drift/health to a viewer only;
 // GET services and /inventory serve the rows (inventory filtered by role).
+// A deployment deleted by hand shows as drift. Computing the same again publishes nothing.
 func TestK8S061_ObservedStackUpdatedAndEndpoints(t *testing.T) {
 	e, admin, _, viewer, other := m6env(t)
 	e.do("POST", "/api/v1/namespaces/a/stacks", `{"slug":"s1","asset":"web","target":"home"}`, admin)
@@ -32,7 +33,7 @@ func TestK8S061_ObservedStackUpdatedAndEndpoints(t *testing.T) {
 
 	eng := inventory.New(e.s.db, time.Millisecond)
 	WithInventory(eng)(e.s)
-	eng.SetCache("home", cacheStub{}) // the deployment was deleted by hand
+	eng.SetCache("home", cacheStub{})
 	sub, _, _ := e.s.bus.Subscribe(nil)
 	eng.Recompute(id)
 
@@ -52,7 +53,6 @@ func TestK8S061_ObservedStackUpdatedAndEndpoints(t *testing.T) {
 		e.s.visible(&auth.Principal{ID: "u2", AuthMethod: "oidc"}, ev) {
 		t.Fatal("stack.updated visibility")
 	}
-	// unchanged recompute publishes nothing
 	eng.Recompute(id)
 	select {
 	case x := <-sub.C:

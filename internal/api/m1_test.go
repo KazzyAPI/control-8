@@ -18,7 +18,6 @@ import (
 	"github.com/KazzyAPI/control-8/internal/auth"
 	"github.com/KazzyAPI/control-8/internal/authz"
 	"github.com/KazzyAPI/control-8/internal/config"
-	"github.com/KazzyAPI/control-8/internal/events"
 	"github.com/KazzyAPI/control-8/internal/store"
 )
 
@@ -38,13 +37,10 @@ func newEnv(t *testing.T) *env {
 	}
 	t.Cleanup(func() { db.Close() })
 	buf := &bytes.Buffer{}
-	cfg := &config.Config{PublicURL: "http://localhost:8000", BreakglassHash: auth.HashPassword(bgPass)}
-	cfg.EventsMaxConns = 500
-	s := &server{db: db, cfg: cfg, now: time.Now, fails: map[string][]time.Time{}, streams: map[string]int{}, bus: events.New(100, time.Now()),
-		tick: func(time.Duration) (<-chan time.Time, func()) { return make(chan time.Time), func() {} }}
-	mux := http.NewServeMux()
-	s.routes(mux)
-	return &env{t, s, requestID(accessLog(slog.New(slog.NewJSONHandler(buf, nil)), mux)), buf}
+	s := newServer(db, slog.New(slog.NewJSONHandler(buf, nil)), &config.Config{PublicURL: "http://localhost:8000", BreakglassHash: auth.HashPassword(bgPass),
+		EventsMaxConns: 500, EventsReplay: 100, RolloutTimeout: 5 * time.Minute, ScannerTimeout: 30 * time.Second})
+	s.tick = func(time.Duration) (<-chan time.Time, func()) { return make(chan time.Time), func() {} }
+	return &env{t, s, s.handler(), buf}
 }
 
 func (e *env) do(method, path, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -80,7 +76,18 @@ func (e *env) audits(action, outcome string) int {
 	return n
 }
 
-func TestAUTH010_BreakGlassLoginMe(t *testing.T) { // AUTH-010, AUTH-011, AUTH-012, DOM-009
+// stack reads a stack that the test has placed.
+func (e *env) stack(ns, slug string) Stack {
+	e.t.Helper()
+	x, err := e.s.stack(`WHERE n.slug=? AND st.slug=?`, ns, slug)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return x
+}
+
+// AUTH-010, AUTH-011, AUTH-012, DOM-009: the emergency sign-in works, is recorded either way, and is gone without a hash.
+func TestAUTH010_BreakGlassLoginMe(t *testing.T) {
 	e := newEnv(t)
 	if w := e.do("POST", "/auth/break-glass", `{"password":"nope"}`, nil); w.Code != 401 {
 		t.Fatalf("bad password: %d", w.Code)
@@ -153,7 +160,9 @@ func TestAPI001_003_BodyAndProblem(t *testing.T) {
 	}
 }
 
-func TestAUTH020_RoleResolution(t *testing.T) { // table over bindings -> effective rank
+// AUTH-020, AUTH-024: the highest matching role wins. A binding without a namespace counts in all of them, and global_admin counts only
+// there.
+func TestAUTH020_RoleResolution(t *testing.T) {
 	e := newEnv(t)
 	db := e.s.db
 	db.Exec(`INSERT INTO role_binding(id,idp_group,namespace_id,role) VALUES
@@ -164,24 +173,24 @@ func TestAUTH020_RoleResolution(t *testing.T) { // table over bindings -> effect
 		want   int
 	}{
 		{[]string{"a"}, "shop", 1},
-		{[]string{"a", "b"}, "shop", 3}, // highest wins
+		{[]string{"a", "b"}, "shop", 3},
 		{[]string{"a"}, "other", 0},
-		{[]string{"c"}, "other", 2}, // null namespace, non-global role: every namespace
+		{[]string{"c"}, "other", 2},
 		{[]string{"c"}, "", 0},
 		{[]string{"ga"}, "other", 4},
 		{[]string{"ga"}, "", 4},
-		{[]string{"gx"}, "shop", 0}, // global_admin only counts with null namespace
+		{[]string{"gx"}, "shop", 0},
 		{nil, "shop", 0},
 	}
 	for _, c := range cases {
-		if got := authz.Effective(db, &auth.Principal{Groups: c.groups}, c.ns); got != c.want {
+		if got := authz.Load(db, &auth.Principal{Groups: c.groups}).In(c.ns, ""); got != c.want {
 			t.Errorf("groups=%v ns=%q got %d want %d", c.groups, c.ns, got, c.want)
 		}
 	}
 }
 
 func addOwner(e *env, sub, groups string) {
-	e.s.db.Exec(`INSERT INTO "user"(id,issuer,subject,groups) VALUES(?,?,?,?)`, "usr_"+sub, "https://idp", sub, groups)
+	e.s.db.Exec(`INSERT INTO "user"(id,issuer,subject,display_name,groups) VALUES(?,?,?,'Sue',?)`, "usr_"+sub, "https://idp", sub, groups)
 }
 
 func syncTokens(t *testing.T, e *env, defs ...auth.TokenDef) {
@@ -190,6 +199,9 @@ func syncTokens(t *testing.T, e *env, defs ...auth.TokenDef) {
 	}
 }
 
+// A token has the lower of its own role and its owner's (AUTH-032) and cannot manage role bindings (AUTH-034). It works in the header
+// only (AUTH-035), and lists show neither the token nor its hash (AUTH-033). One that has expired, has no known owner, or is gone from
+// the configuration no longer works.
 func TestAUTH030_035_Tokens(t *testing.T) {
 	e := newEnv(t)
 	plain, hash := auth.GenToken()
@@ -202,28 +214,23 @@ func TestAUTH030_035_Tokens(t *testing.T) {
 	syncTokens(t, e, def)
 	bearer := map[string]string{"Authorization": "Bearer " + plain}
 
-	// authenticates; role = min(token admin, owner global_admin) -> not global admin (AUTH-032)
 	w := e.do("GET", "/api/v1/me", "", bearer)
 	if w.Code != 200 || strings.Contains(w.Body.String(), `"global_admin":true`) {
 		t.Fatalf("me: %d %s", w.Code, w.Body)
 	}
-	// AUTH-034: tokens cannot manage role bindings; denial audited
 	if w := e.do("POST", "/api/v1/role-bindings", `{"idp_group":"g","role":"viewer"}`, bearer); w.Code != 403 || !strings.Contains(w.Body.String(), "token_not_allowed") {
 		t.Fatalf("token write: %d %s", w.Code, w.Body)
 	}
 	if e.audits("role_binding.create", "denied") != 1 {
 		t.Fatal("denied call not audited")
 	}
-	// AUTH-035: header only
 	if w := e.do("GET", "/api/v1/me?token="+plain, "", nil); w.Code != 401 {
 		t.Fatalf("query token: %d", w.Code)
 	}
-	// listing: no hash, no plaintext (AUTH-033)
 	w = e.do("GET", "/api/v1/tokens", "", bearer)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ci"`) || strings.Contains(w.Body.String(), hash) || strings.Contains(w.Body.String(), plain) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"ci"`) || !strings.Contains(w.Body.String(), `"owner_name":"Sue"`) || strings.Contains(w.Body.String(), hash) || strings.Contains(w.Body.String(), plain) {
 		t.Fatalf("tokens: %d %s", w.Code, w.Body)
 	}
-	// removed from config -> revoked -> 401; sync audited
 	syncTokens(t, e)
 	if w := e.do("GET", "/api/v1/me", "", bearer); w.Code != 401 {
 		t.Fatalf("revoked: %d", w.Code)
@@ -231,13 +238,11 @@ func TestAUTH030_035_Tokens(t *testing.T) {
 	if e.audits("token.config_sync", "success") != 2 {
 		t.Fatal("token.config_sync not audited")
 	}
-	// expired -> 401
 	def.ExpiresAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	syncTokens(t, e, def)
 	if w := e.do("GET", "/api/v1/me", "", bearer); w.Code != 401 {
 		t.Fatalf("expired: %d", w.Code)
 	}
-	// unresolved owner -> 401
 	def.ExpiresAt, def.OwnerSub = time.Now().Add(time.Hour).UTC().Format(time.RFC3339), "ghost"
 	syncTokens(t, e, def)
 	if w := e.do("GET", "/api/v1/me", "", bearer); w.Code != 401 {
@@ -292,9 +297,9 @@ func TestDOM008_AuditAppendOnly(t *testing.T) {
 	}
 }
 
-func TestRoleBindingsAPI(t *testing.T) { // AUTH-020, AUTH-022, DOM-009
+// AUTH-020, AUTH-022, DOM-009: only a global admin manages role bindings, and signing out ends the session.
+func TestRoleBindingsAPI(t *testing.T) {
 	e := newEnv(t)
-	// anonymous and non-admin sessions
 	addOwner(e, "u", `["viewers"]`)
 	cookie, _, _ := auth.NewSession(e.s.db, "usr_u", "oidc", time.Hour, time.Now())
 	nonAdmin := map[string]string{"Cookie": "c8_session=" + cookie}
@@ -302,8 +307,9 @@ func TestRoleBindingsAPI(t *testing.T) { // AUTH-020, AUTH-022, DOM-009
 		t.Fatalf("non-admin list: %d", w.Code)
 	}
 	h, _ := e.login()
+	e.s.db.Exec(`INSERT INTO namespace(id,slug,display_name,environment_tier,created_at,updated_at) VALUES('ns_shop','shop','Shop','non-prod','x','x')`)
 	w := e.do("POST", "/api/v1/role-bindings", `{"idp_group":"shop-devs","namespace":"shop","role":"operator"}`, h)
-	var b binding
+	var b Binding
 	json.Unmarshal(w.Body.Bytes(), &b)
 	if w.Code != 201 || !strings.HasPrefix(b.ID, "rb_") {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
@@ -330,7 +336,6 @@ func TestRoleBindingsAPI(t *testing.T) { // AUTH-020, AUTH-022, DOM-009
 	if e.audits("role_binding.create", "success") != 1 || e.audits("role_binding.delete", "success") != 1 || e.audits("role_binding.list", "denied") != 1 {
 		t.Fatal("audit rows missing")
 	}
-	// logout kills the session
 	if w := e.do("POST", "/auth/logout", "", h); w.Code != 204 {
 		t.Fatalf("logout: %d", w.Code)
 	}
@@ -340,6 +345,7 @@ func TestRoleBindingsAPI(t *testing.T) { // AUTH-020, AUTH-022, DOM-009
 }
 
 // API-002: every registered /api/v1 route is in openapi.yaml and vice versa; x-milestone paths are skipped.
+// The marker stands right under the path, before the first method.
 func TestAPI002_OpenAPIParity(t *testing.T) {
 	raw, err := os.ReadFile("../../docs/specs/openapi.yaml")
 	if err != nil {
@@ -359,7 +365,7 @@ func TestAPI002_OpenAPIParity(t *testing.T) {
 		case regexp.MustCompile(`^  /\S*:$`).MatchString(l):
 			path, skip = strings.TrimSuffix(strings.TrimSpace(l), ":"), false
 		case strings.HasPrefix(l, "    x-milestone:"):
-			skip = true // marker sits right under the path line, before any method
+			skip = true
 		}
 		if m := regexp.MustCompile(`^    (get|post|put|patch|delete):`).FindStringSubmatch(l); inPaths && m != nil && !skip {
 			spec[strings.ToUpper(m[1])+" /api/v1"+path] = true
@@ -384,11 +390,12 @@ func TestAPI002_OpenAPIParity(t *testing.T) {
 	}
 }
 
-func TestAUTH010_BreakGlassLoginForm(t *testing.T) { // AUTH-010: the /login page form
+// AUTH-010: the form of the login page.
+func TestAUTH010_BreakGlassLoginForm(t *testing.T) {
 	e := newEnv(t)
 	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	if w := e.do("POST", "/auth/break-glass", "password=nope", form); w.Code != 401 {
-		t.Fatalf("bad password: %d", w.Code)
+	if w := e.do("POST", "/auth/break-glass", "password=nope", form); w.Code != 303 || w.Header().Get("Location") != "/login?error=invalid_credentials" || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("bad password: %d %v", w.Code, w.Header())
 	}
 	w := e.do("POST", "/auth/break-glass", "password="+bgPass, form)
 	if w.Code != 303 || w.Header().Get("Location") != "/" || len(w.Result().Cookies()) == 0 {

@@ -1,32 +1,35 @@
-// Package inventory turns informer caches into service rows, drift and stack health (K8S-061..062, 065).
+// Package inventory turns informer caches into service rows, drift and stack health (K8S-061, K8S-062, K8S-065).
 package inventory
 
 import (
-	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/KazzyAPI/control-8/internal/image"
+	rt "github.com/KazzyAPI/control-8/internal/runtime"
 	k8s "github.com/KazzyAPI/control-8/internal/runtime/kubernetes"
+	"github.com/KazzyAPI/control-8/internal/store"
 )
 
-// Input is everything Compute needs; it never touches a cluster (K8S-061).
+// Input is everything Compute needs. Inventory, Rendered, Revision and Databases describe the desired revision (K8S-026); Cached is the
+// workloads and pods that the informers hold.
 type Input struct {
-	Inventory                        []k8s.Ref        // desired revision inventory (K8S-026)
-	Rendered                         []map[string]any // desired revision rendered objects
+	Inventory                        []k8s.Ref
+	Rendered                         []rt.Object
 	Revision                         int
-	Databases                        []string // revision database_services (Kind/name)
+	Databases                        []string
 	Frozen, Unreachable, Progressing bool
-	Cached                           []map[string]any // cached workloads and pods of the stack
+	Cached                           []rt.Object
 }
 
+// Container is one container of a workload.
 type Container struct {
 	Name  string `json:"name"`
 	Image string `json:"image"`
 }
 
-// Service is the Service shape of 03.
+// Service is one workload as it runs, the Service of the API (03).
 type Service struct {
 	Name       string      `json:"name"`
 	Kind       string      `json:"kind"`
@@ -40,7 +43,7 @@ type Service struct {
 	Containers []Container `json:"containers"`
 }
 
-// Drift is the DriftItem shape of 03 (04 names, `service` = Kind/name).
+// Drift is one difference between the desired revision and the cluster, the DriftItem of the API (03). Service is Kind/name.
 type Drift struct {
 	Kind     string  `json:"kind"`
 	Service  string  `json:"service"`
@@ -49,184 +52,159 @@ type Drift struct {
 	Message  string  `json:"message"`
 }
 
+// Result is the observed state of one stack.
 type Result struct {
 	Services []Service
 	Drift    []Drift
 	Health   string
 }
 
-func ptr(s string) *string {
-	if s == "" {
-		return nil
+// mainContainers leaves out init and ephemeral containers.
+func mainContainers(o rt.Object) []Container {
+	out := []Container{}
+	for _, c := range k8s.List(k8s.PodSpec(o), "containers") {
+		out = append(out, Container{Name: k8s.Str(c, "name"), Image: k8s.Str(c, "image")})
 	}
-	return &s
+	return out
 }
 
-func num(o any, def int, keys ...string) int {
-	switch v := k8s.Dig(o, keys...).(type) {
-	case int64:
-		return int(v)
-	case int:
-		return v
-	case float64:
-		return int(v)
-	}
-	return def
-}
-
-func lbl(o map[string]any, k string) string {
-	if v := k8s.Dig(o, "metadata", "labels", k); v != nil {
-		return fmt.Sprint(v)
-	}
-	return ""
-}
-
-// noDigest drops "@sha256:..." so drift compares repo:tag only (K8S-062).
-func noDigest(img string) string { s, _, _ := strings.Cut(img, "@"); return s }
-
-func tmplContainers(o map[string]any) (out []Container) {
-	l, _ := k8s.Dig(k8s.PodSpec(o), "containers").([]any)
-	for _, c := range l {
-		m, _ := c.(map[string]any)
-		n, _ := m["name"].(string)
-		i, _ := m["image"].(string)
-		out = append(out, Container{n, i})
-	}
-	return
-}
-
-// replicas returns desired and ready counts per kind.
-func replicas(o map[string]any) (desired, ready int) {
+// replicas returns the desired and ready counts of a workload; a CronJob has none.
+func replicas(o rt.Object) (desired, ready int) {
 	switch k8s.Kind(o) {
 	case "Deployment", "StatefulSet":
-		return num(o, 1, "spec", "replicas"), num(o, 0, "status", "readyReplicas")
+		return k8s.Int(o, 1, "spec", "replicas"), k8s.Int(o, 0, "status", "readyReplicas")
 	case "DaemonSet":
-		return num(o, 0, "status", "desiredNumberScheduled"), num(o, 0, "status", "numberReady")
+		return k8s.Int(o, 0, "status", "desiredNumberScheduled"), k8s.Int(o, 0, "status", "numberReady")
 	case "Job":
-		return num(o, 1, "spec", "completions"), num(o, 0, "status", "succeeded")
+		return k8s.Int(o, 1, "spec", "completions"), k8s.Int(o, 0, "status", "succeeded")
 	}
-	return 0, 0 // CronJob
+	return 0, 0
 }
 
-func podReady(p map[string]any) bool {
-	cs, _ := k8s.Dig(p, "status", "conditions").([]any)
-	for _, c := range cs {
-		if m, _ := c.(map[string]any); m["type"] == "Ready" && m["status"] == "True" {
-			return true
-		}
-	}
-	return false
+func podReady(p rt.Object) bool {
+	return slices.ContainsFunc(k8s.List(p, "status", "conditions"), func(c rt.Object) bool {
+		return k8s.Str(c, "type") == "Ready" && k8s.Str(c, "status") == "True"
+	})
 }
 
-// imageID is the imageID of the first container of a ready pod selected by the workload.
-func imageID(w map[string]any, pods []map[string]any) string {
-	sel, _ := k8s.Dig(w, "spec", "selector", "matchLabels").(map[string]any)
-	if len(sel) == 0 {
+// imageID is what the first container runs in a ready pod that the workload selects.
+func imageID(w rt.Object, pods []rt.Object) string {
+	selector := k8s.Map(w, "spec", "selector", "matchLabels")
+	if len(selector) == 0 {
 		return ""
 	}
 	for _, p := range pods {
-		match := true
-		for k, v := range sel {
-			if lbl(p, k) != v {
-				match = false
-			}
+		selected := true
+		for k, v := range selector {
+			selected = selected && k8s.Label(p, k) == v
 		}
-		if cs, _ := k8s.Dig(p, "status", "containerStatuses").([]any); match && podReady(p) && len(cs) > 0 {
-			id, _ := cs[0].(map[string]any)["imageID"].(string)
-			return id
+		if cs := k8s.List(p, "status", "containerStatuses"); selected && podReady(p) && len(cs) > 0 {
+			return k8s.Str(cs[0], "imageID")
 		}
 	}
 	return ""
 }
 
-// Compute is pure: services, drift and health of one stack from cached objects (K8S-062, 03 health precedence).
+// Compute works out the services, the drift and the health of one stack from cached objects; it never touches a cluster (K8S-062).
 func Compute(in Input) Result {
-	want := map[string]bool{} // inventory workloads
+	wanted, rendered, live := map[string]bool{}, map[string]rt.Object{}, map[string]rt.Object{}
+	var names []string
+	var pods []rt.Object
 	for _, r := range in.Inventory {
 		if k8s.IsWorkload(r.Kind) {
-			want[r.Kind+"/"+r.Name] = true
+			wanted[r.Kind+"/"+r.Name] = true
+			names = append(names, r.Kind+"/"+r.Name)
 		}
 	}
-	rendered := map[string]map[string]any{}
 	for _, o := range in.Rendered {
 		rendered[k8s.Name(o)] = o
 	}
-	have, pods := map[string]map[string]any{}, []map[string]any{}
 	for _, o := range in.Cached {
 		if k8s.Kind(o) == "Pod" {
 			pods = append(pods, o)
-		} else {
-			have[k8s.Name(o)] = o
+			continue
 		}
+		live[k8s.Name(o)] = o
+		names = append(names, k8s.Name(o))
 	}
-	names := []string{}
-	for n := range want {
-		names = append(names, n)
-	}
-	for n := range have {
-		if !want[n] {
-			names = append(names, n)
-		}
-	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	r := Result{Services: []Service{}, Drift: []Drift{}}
-	rev := strconv.Itoa(in.Revision)
 	notReady := false
-	for _, n := range names {
-		kind, _, _ := strings.Cut(n, "/")
-		o := have[n]
-		s := Service{Name: n, Kind: kind, IsDatabase: slices.Contains(in.Databases, n), Containers: []Container{}}
-		if o == nil {
-			s.State, s.Health = "missing", "none"
-			r.Drift = append(r.Drift, Drift{"service_missing", n, nil, nil, n + " is in the revision but not in the cluster"})
-			r.Services = append(r.Services, s)
-			continue
-		}
-		s.Desired, s.Ready = replicas(o)
-		s.Containers = tmplContainers(o)
-		if len(s.Containers) > 0 {
-			s.ImageRef = ptr(s.Containers[0].Image)
-		}
-		s.ImageID = ptr(imageID(o, pods))
-		s.State, s.Health = "running", "healthy"
-		if s.Ready < s.Desired {
-			notReady = true
-			s.State, s.Health = "degraded", "unhealthy"
-			if num(o, 0, "status", "observedGeneration") < num(o, 0, "metadata", "generation") ||
-				(kind != "DaemonSet" && num(o, s.Desired, "status", "updatedReplicas") < s.Desired) {
-				s.State, s.Health = "progressing", "starting"
-			}
-		}
+	for _, n := range slices.Compact(names) {
+		s := observe(n, live[n], pods)
+		s.IsDatabase = slices.Contains(in.Databases, n)
 		r.Services = append(r.Services, s)
-		if !want[n] {
-			r.Drift = append(r.Drift, Drift{"service_extra", n, nil, nil, n + " is labelled for this stack but not in the revision"})
-			continue
+		notReady = notReady || s.State == "degraded" || s.State == "progressing"
+		switch {
+		case live[n] == nil:
+			r.Drift = append(r.Drift, Drift{Kind: "service_missing", Service: n, Message: n + " is in the revision but not in the cluster"})
+		case !wanted[n]:
+			r.Drift = append(r.Drift, Drift{Kind: "service_extra", Service: n, Message: n + " is labelled for this stack but not in the revision"})
+		default:
+			r.Drift = append(r.Drift, drift(n, s.Containers, rendered[n], live[n], in.Revision)...)
 		}
-		for _, c := range s.Containers {
-			for _, rc := range tmplContainers(rendered[n]) {
-				if rc.Name == c.Name && noDigest(rc.Image) != noDigest(c.Image) {
-					r.Drift = append(r.Drift, Drift{"image_mismatch", n, ptr(rc.Image), ptr(c.Image), n + " container " + c.Name + " runs a different image"})
-				}
+	}
+	r.Health = health(in, notReady, len(r.Drift) > 0)
+	return r
+}
+
+// observe describes one workload; o is nil when the cluster does not have it. A workload that is short of replicas is progressing while
+// its controller still has work to do, and degraded after that.
+func observe(name string, o rt.Object, pods []rt.Object) Service {
+	kind, _, _ := strings.Cut(name, "/")
+	s := Service{Name: name, Kind: kind, State: "missing", Health: "none", Containers: []Container{}}
+	if o == nil {
+		return s
+	}
+	s.State, s.Health = "running", "healthy"
+	s.Desired, s.Ready = replicas(o)
+	s.Containers = mainContainers(o)
+	if len(s.Containers) > 0 {
+		s.ImageRef = store.Null(s.Containers[0].Image)
+	}
+	s.ImageID = store.Null(imageID(o, pods))
+	if s.Ready < s.Desired {
+		s.State, s.Health = "degraded", "unhealthy"
+		if k8s.Int(o, 0, "status", "observedGeneration") < k8s.Int(o, 0, "metadata", "generation") ||
+			kind != "DaemonSet" && k8s.Int(o, s.Desired, "status", "updatedReplicas") < s.Desired {
+			s.State, s.Health = "progressing", "starting"
+		}
+	}
+	return s
+}
+
+// drift compares one workload with its revision. Images are compared without their digest (K8S-062).
+func drift(name string, running []Container, rendered, live rt.Object, revision int) (out []Drift) {
+	for _, c := range running {
+		for _, want := range mainContainers(rendered) {
+			if want.Name == c.Name && image.Parse(want.Image).Tagged() != image.Parse(c.Image).Tagged() {
+				out = append(out, Drift{Kind: "image_mismatch", Service: name, Expected: store.Null(want.Image), Actual: store.Null(c.Image),
+					Message: name + " container " + c.Name + " runs a different image"})
 			}
 		}
-		if in.Revision > 0 && lbl(o, "control-8/revision") != rev {
-			r.Drift = append(r.Drift, Drift{"label_mismatch", n, ptr(rev), ptr(lbl(o, "control-8/revision")), n + " control-8/revision label is not the desired revision"})
-		}
 	}
-	switch { // precedence: unknown > frozen > progressing > degraded > drifted > healthy
+	want, got := strconv.Itoa(revision), k8s.Label(live, "control-8/revision")
+	if revision > 0 && got != want {
+		out = append(out, Drift{Kind: "label_mismatch", Service: name, Expected: &want, Actual: store.Null(got),
+			Message: name + " control-8/revision label is not the desired revision"})
+	}
+	return out
+}
+
+// health picks the most telling state: unknown, frozen, progressing, degraded, drifted, healthy, in that order (03).
+func health(in Input, notReady, drifted bool) string {
+	switch {
 	case in.Unreachable:
-		r.Health = "unknown"
+		return "unknown"
 	case in.Frozen:
-		r.Health = "frozen"
+		return "frozen"
 	case in.Progressing:
-		r.Health = "progressing"
+		return "progressing"
 	case notReady:
-		r.Health = "degraded"
-	case len(r.Drift) > 0:
-		r.Health = "drifted"
-	default:
-		r.Health = "healthy"
+		return "degraded"
+	case drifted:
+		return "drifted"
 	}
-	return r
+	return "healthy"
 }

@@ -32,7 +32,7 @@ func kindDriver(t *testing.T) (*Driver, dynamic.Interface) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { dyn.Resource(nsGVR).Delete(context.Background(), kindNS, metav1.DeleteOptions{}) }) // test namespace only
+	t.Cleanup(func() { dyn.Resource(nsGVR).Delete(context.Background(), kindNS, metav1.DeleteOptions{}) })
 	return NewDriver(dyn), dyn
 }
 
@@ -58,13 +58,15 @@ func get(dyn dynamic.Interface, kind, name string) (*unstructured.Unstructured, 
 }
 
 // K8S-000, K8S-011, K8S-041..043, D-37, D-35 against a real API server (M7 acceptance).
+// Revision 2 drops a ConfigMap, which is pruned, and a PVC, which stays. An object of the same name without our label, or with one of
+// Argo CD, stops the apply before the first write. An edit with kubectl of a field we own conflicts with the next apply. A teardown
+// leaves the PVCs and the namespace.
 func TestKindM7_ApplyPruneOwnershipTeardown(t *testing.T) {
 	d, dyn := kindDriver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	v1 := render(t, cmDoc("cfg")+"---\n"+cmDoc("old")+"---\n"+kpvc+"---\n"+kdep)
 
-	// apply: namespace created, objects labelled, field manager control-8
 	if err := d.Precheck(ctx, v1); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +81,6 @@ func TestKindM7_ApplyPruneOwnershipTeardown(t *testing.T) {
 		t.Fatalf("managed fields %v", mf)
 	}
 
-	// revision 2 drops ConfigMap old: pruned; the PVC is not in the revision either and stays
 	v2 := render(t, cmDoc("cfg")+"---\n"+kdep)
 	if err := d.Precheck(ctx, v2); err != nil {
 		t.Fatal(err)
@@ -95,7 +96,6 @@ func TestKindM7_ApplyPruneOwnershipTeardown(t *testing.T) {
 		t.Fatal("PVC was pruned")
 	}
 
-	// an unlabelled object with the same name: refused before any write, nothing else created
 	foreign := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "foreign"}}}
 	dyn.Resource(kindGVR("ConfigMap")).Namespace(kindNS).Create(ctx, foreign, metav1.CreateOptions{})
 	err = d.Precheck(ctx, render(t, cmDoc("brand-new")+"---\n"+cmDoc("foreign")))
@@ -106,7 +106,6 @@ func TestKindM7_ApplyPruneOwnershipTeardown(t *testing.T) {
 		t.Fatal("precheck wrote before refusing")
 	}
 
-	// Argo tracking label: argo_managed
 	foreign.SetName("argo")
 	foreign.SetLabels(map[string]string{"argocd.argoproj.io/instance": "app"})
 	dyn.Resource(kindGVR("ConfigMap")).Namespace(kindNS).Create(ctx, foreign, metav1.CreateOptions{})
@@ -114,7 +113,6 @@ func TestKindM7_ApplyPruneOwnershipTeardown(t *testing.T) {
 		t.Fatalf("argo: %v", err)
 	}
 
-	// kubectl edit of a field we own: the next apply conflicts (never forced)
 	web, _ := get(dyn, "Deployment", "web")
 	unstructured.SetNestedField(web.Object, int64(3), "spec", "replicas")
 	if _, err := dyn.Resource(kindGVR("Deployment")).Namespace(kindNS).Update(ctx, web, metav1.UpdateOptions{FieldManager: "kubectl-edit"}); err != nil {
@@ -124,7 +122,6 @@ func TestKindM7_ApplyPruneOwnershipTeardown(t *testing.T) {
 		t.Fatalf("edit conflict: %v", err)
 	}
 
-	// teardown: everything but PVCs goes, the namespace stays
 	out, err := d.Teardown(ctx, v2.Stack)
 	if err != nil || !strings.Contains(out, "kept PersistentVolumeClaim/data") {
 		t.Fatalf("%q %v", out, err)

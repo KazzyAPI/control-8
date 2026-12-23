@@ -45,13 +45,14 @@ func TestK8S001_Parse(t *testing.T) {
 	}
 }
 
+// No change, no audit entry.
 func TestK8S002_SyncAudit(t *testing.T) {
 	db, _ := store.Open(filepath.Join(t.TempDir(), "c.db"))
 	defer db.Close()
 	mk := func(tier string, names ...string) []Spec {
 		var s []Spec
 		for _, n := range names {
-			s = append(s, Spec{Name: n, Kind: "kubernetes", Tier: tier, KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_X"})
+			s = append(s, Spec{Name: n, Kind: "kubernetes", Tier: tier, KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_X"}})
 		}
 		return s
 	}
@@ -65,7 +66,7 @@ func TestK8S002_SyncAudit(t *testing.T) {
 	if b[0].ID != id {
 		t.Fatal("id not stable")
 	}
-	Sync(db, b) // no change: no audit row
+	Sync(db, b)
 	var n int
 	var det string
 	db.QueryRow(`SELECT count(*) FROM audit_event WHERE action='target.config_sync' AND actor_type='system'`).Scan(&n)
@@ -88,20 +89,35 @@ func (f *fakeV) ServerVersion() (*version.Info, error) {
 }
 
 // K8S-003 + EVT: reachability changes publish target.status once per change.
+// Without a change only last_seen_at moves and no event is published.
 func TestK8S003_CheckPublishesOnChange(t *testing.T) {
 	f := &fakeV{err: errors.New("dial tcp: refused")}
-	c := NewChecker([]Spec{{ID: "tgt_1", Name: "t", Kind: "kubernetes", Tier: "prod", KubeAuth: "in_cluster"}},
+	c := NewChecker([]Spec{{ID: "tgt_1", Name: "t", Kind: "kubernetes", Tier: "prod", KubeRef: KubeRef{KubeAuth: "in_cluster"}}},
 		func(Spec) (Versioner, error) { return f, nil })
 	var got []Target
 	c.Publish = func(t Target) { got = append(got, t) }
 	c.Check("t")
-	c.Check("t") // unchanged: no event
+	c.Check("t")
 	f.err = nil
 	c.Check("t")
-	c.Check("t") // only last_seen_at moves
+	c.Check("t")
 	if len(got) != 2 || got[0].Reachable || *got[0].LastError == "" || got[0].Sync != "down" ||
 		!got[1].Reachable || *got[1].ServerVersion != "v1.31.0" || got[1].LastError != nil {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// K8S-064: a check of a target that stays reachable leaves the state of its informers alone.
+func TestK8S064_CheckKeepsSync(t *testing.T) {
+	c := NewChecker([]Spec{{ID: "tgt_1", Name: "t", Kind: "kubernetes", Tier: "prod", KubeRef: KubeRef{KubeAuth: "in_cluster"}}},
+		func(Spec) (Versioner, error) { return &fakeV{}, nil })
+	c.Check("t")
+	c.SetSync("t", "watching")
+	published := 0
+	c.Publish = func(Target) { published++ }
+	c.Check("t")
+	if got, _ := c.Get("t"); got.Sync != "watching" || published != 0 {
+		t.Fatalf("sync=%s, events=%d", got.Sync, published)
 	}
 }
 
@@ -111,12 +127,12 @@ func TestK8S001_KubeconfigInvalidNeverLeaks(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "kc"), []byte("not: [a kubeconfig\n"+secret), 0o600)
 	env := map[string]string{"C8_KUBECONFIG_ENV": "garbage " + secret}
-	build := BuildClient(func(k string) string { return env[k] }, os.ReadFile)
+	build := Source{Getenv: func(k string) string { return env[k] }, ReadFile: os.ReadFile}.Discovery
 	specs := []Spec{
-		{ID: "1", Name: "env", Kind: "kubernetes", KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_ENV"},
-		{ID: "2", Name: "file", Kind: "kubernetes", KubeAuth: "kubeconfig", KubeconfigPath: filepath.Join(dir, "kc")},
-		{ID: "3", Name: "missing", Kind: "kubernetes", KubeAuth: "kubeconfig", KubeconfigPath: filepath.Join(dir, "nope")},
-		{ID: "4", Name: "unset", Kind: "kubernetes", KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_UNSET"},
+		{ID: "1", Name: "env", Kind: "kubernetes", KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_ENV"}},
+		{ID: "2", Name: "file", Kind: "kubernetes", KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigPath: filepath.Join(dir, "kc")}},
+		{ID: "3", Name: "missing", Kind: "kubernetes", KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigPath: filepath.Join(dir, "nope")}},
+		{ID: "4", Name: "unset", Kind: "kubernetes", KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_UNSET"}},
 	}
 	c := NewChecker(specs, build)
 	var events []Target
@@ -143,7 +159,7 @@ func TestK8S002_TargetInUse(t *testing.T) {
 	db, _ := store.Open(filepath.Join(t.TempDir(), "c.db"))
 	defer db.Close()
 	spec := func(n string) Spec {
-		return Spec{Name: n, Kind: "kubernetes", Tier: "prod", KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_X"}
+		return Spec{Name: n, Kind: "kubernetes", Tier: "prod", KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigEnv: "C8_KUBECONFIG_X"}}
 	}
 	a := []Spec{spec("a"), spec("b")}
 	if err := Sync(db, a); err != nil {

@@ -16,7 +16,9 @@ func (e *env) user(sub, groups string) map[string]string {
 	return map[string]string{"Cookie": cookieName + "=" + cookie, "X-CSRF-Token": csrf}
 }
 
-func TestM2_NamespaceAssetMatrix(t *testing.T) { // API-005, DOM-009, GRT-001, GRT-003, GRT-027, D-50
+// API-005, DOM-009, GRT-001, GRT-003, GRT-027, D-50: role by endpoint, for the viewer, the operator and the admin of namespace a and for
+// somebody without a role. A deleted app is made again for the rows after it. A prod namespace needs an approver group.
+func TestM2_NamespaceAssetMatrix(t *testing.T) {
 	e := newEnv(t)
 	admin, _ := e.login()
 	e.s.db.Exec(`INSERT INTO role_binding(id,idp_group,namespace_id,role) VALUES
@@ -24,7 +26,7 @@ func TestM2_NamespaceAssetMatrix(t *testing.T) { // API-005, DOM-009, GRT-001, G
 	va, oa, aa, nobody := e.user("va", `["va"]`), e.user("oa", `["oa"]`), e.user("aa", `["aa"]`), e.user("no", `[]`)
 
 	post := func(h map[string]string, path, body string) int { return e.do("POST", path, body, h).Code }
-	if c := post(admin, "/api/v1/namespaces", `{"slug":"a","display_name":"A"}`); c != 400 { // no tier
+	if c := post(admin, "/api/v1/namespaces", `{"slug":"a","display_name":"A"}`); c != 400 {
 		t.Fatalf("create without tier = %d", c)
 	}
 	if c := post(admin, "/api/v1/namespaces", `{"slug":"a","display_name":"A","environment_tier":"prod"}`); c != 400 {
@@ -42,7 +44,6 @@ func TestM2_NamespaceAssetMatrix(t *testing.T) { // API-005, DOM-009, GRT-001, G
 		t.Fatalf("duplicate = %d", c)
 	}
 
-	// role x endpoint: want status per caller (viewer, operator, admin-of-a, no-binding) for namespace a.
 	asset := `{"slug":"web","name":"Web"}`
 	cases := []struct {
 		method, path, body string
@@ -62,13 +63,12 @@ func TestM2_NamespaceAssetMatrix(t *testing.T) { // API-005, DOM-009, GRT-001, G
 	for _, c := range cases {
 		for i, h := range []map[string]string{va, oa, aa, nobody} {
 			if i == 2 && c.path == "/api/v1/namespaces/a/assets" && c.method == "POST" {
-				e.do("POST", c.path, c.body, oa) // ensure it exists (operator ran before; admin hits 409)
+				e.do("POST", c.path, c.body, oa)
 			}
 			if w := e.do(c.method, c.path, c.body, h); w.Code != c.want[i] {
 				t.Errorf("%s %s as #%d = %d want %d: %s", c.method, c.path, i, w.Code, c.want[i], w.Body)
 			}
 		}
-		// re-create the asset after the delete row so later rows still find it
 		if c.method == "DELETE" && c.want[2] == 204 {
 			e.do("POST", "/api/v1/namespaces/a/assets", asset, oa)
 		}
@@ -91,7 +91,6 @@ func TestM2_NamespaceAssetMatrix(t *testing.T) { // API-005, DOM-009, GRT-001, G
 		t.Fatalf("admin list = %v", l.Items)
 	}
 
-	// admin (global) changes tier + approver_group: allowed and audited; prod needs approver_group.
 	if w := e.do("PATCH", "/api/v1/namespaces/a", `{"environment_tier":"prod"}`, admin); w.Code != 400 {
 		t.Fatalf("to prod without group = %d", w.Code)
 	}
@@ -114,7 +113,8 @@ func TestM2_NamespaceAssetMatrix(t *testing.T) { // API-005, DOM-009, GRT-001, G
 	}
 }
 
-func TestM2_AuditQuery(t *testing.T) { // API-006, API-005
+// API-006, API-005: filters, pages and who sees what.
+func TestM2_AuditQuery(t *testing.T) {
 	e := newEnv(t)
 	admin, _ := e.login()
 	e.s.db.Exec(`INSERT INTO role_binding(id,idp_group,namespace_id,role) VALUES('r1','va','a','viewer')`)

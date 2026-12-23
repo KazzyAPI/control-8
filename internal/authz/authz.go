@@ -2,115 +2,155 @@
 package authz
 
 import (
-	"database/sql"
 	"errors"
+	"log/slog"
 	"slices"
 
 	"github.com/KazzyAPI/control-8/internal/auth"
+	"github.com/KazzyAPI/control-8/internal/store"
 )
 
 var (
-	ErrNotFound  = errors.New("not found") // caller cannot view the namespace (API-005)
-	ErrForbidden = errors.New("forbidden") // can view, lacks the role
+	// ErrNotFound means the caller may not even know that the resource exists (API-005).
+	ErrNotFound = errors.New("not found")
+	// ErrForbidden means the caller can see the resource and lacks the role.
+	ErrForbidden = errors.New("forbidden")
 )
 
-// Rank orders roles: viewer 1 < operator 2 < admin 3 < global_admin 4.
+// The ranks of the roles, lowest to highest. None is no role at all.
+const (
+	None = iota
+	Viewer
+	Operator
+	Admin
+	GlobalAdmin
+)
+
+// Rank is the place of a role name in that order; an unknown name is None.
 func Rank(role string) int { return slices.Index(auth.Roles, role) + 1 }
 
-// Effective returns the principal's rank in namespace ns ("" = global scope, only global_admin counts).
-// Tokens get min(token role, owner's role) and only within their namespace (AUTH-032).
-func Effective(db *sql.DB, p *auth.Principal, ns string) int { return EffectiveIn(db, p, ns, "") }
+// binding is one role_binding row that applies to the principal; direct means it names them, not a group.
+type binding struct {
+	namespace, product *string
+	rank               int
+	direct             bool
+}
 
-// EffectiveIn is Effective with product bindings (AUTH-024, PRD-011, MEM-001..004): highest of global, the namespace's
-// (ns != "") and the product's (product != "", a product id) bindings. A product binding is a group binding, a direct
-// user binding, or ownership (implicit admin). On a stack (ns and product) of a non-built-in product the namespace
-// binding counts at most viewer (MEM-003, AUTH-028). No deny bindings: highest wins.
-func EffectiveIn(db *sql.DB, p *auth.Principal, ns, product string) int {
-	r := 0
+// Access is what one principal may do, read from the database once. Ask the same Access about many resources.
+type Access struct {
+	p        *auth.Principal
+	bindings []binding
+	owned    []string
+	builtin  []string
+}
+
+// Load reads the principal's bindings and the products they own. A failed read is logged and grants nothing.
+func Load(db store.Queryer, p *auth.Principal) Access {
+	a := Access{p: p}
 	if p.BreakGlass {
-		r = 4
-	} else {
-		capNS := false
-		if ns != "" && product != "" {
-			var builtin bool
-			db.QueryRow(`SELECT builtin FROM product WHERE id=?`, product).Scan(&builtin)
-			capNS = !builtin
-		}
-		type bind struct {
-			g, u, n, prod sql.NullString
-			role          string
-		}
-		var all []bind
-		rows, err := db.Query(`SELECT idp_group, user_id, namespace_id, product_id, role FROM role_binding`)
-		if err != nil {
-			return 0
-		}
-		for rows.Next() { // drained first: the pool has one connection
-			var b bind
-			rows.Scan(&b.g, &b.u, &b.n, &b.prod, &b.role)
-			all = append(all, b)
-		}
-		rows.Close()
-		for _, b := range all {
-			k := Rank(b.role)
-			switch {
-			case b.g.Valid && !slices.Contains(p.Groups, b.g.String),
-				b.u.Valid && b.u.String != p.UserID,
-				k == 4 && (b.n.Valid || b.prod.Valid), // global_admin is only global
-				b.n.Valid && b.n.String != ns,
-				b.prod.Valid && b.prod.String != product:
-				continue
-			}
-			if b.n.Valid && capNS {
-				k = min(k, 1)
-			}
-			r = max(r, k)
-		}
-		var owner int
-		if product != "" && p.UserID != "" {
-			db.QueryRow(`SELECT count(*) FROM product_owner WHERE product_id=? AND user_id=?`, product, p.UserID).Scan(&owner)
-			if owner > 0 {
-				r = max(r, 3)
-			}
-		}
+		return a
 	}
-	if ns == "" && product == "" && r < 4 {
-		return 0
+	var err error
+	a.bindings, err = store.List(db, func(r store.Row) (b binding, err error) {
+		var role string
+		err = r.Scan(&b.namespace, &b.product, &role, &b.direct)
+		b.rank = Rank(role)
+		return b, err
+	}, `SELECT namespace_id, product_id, role, user_id IS NOT NULL FROM role_binding WHERE user_id=? OR idp_group IN (SELECT value FROM json_each(?))`,
+		store.Null(p.UserID), store.JSON(p.Groups))
+	if err == nil {
+		a.owned, err = store.Strings(db, `SELECT product_id FROM product_owner WHERE user_id=?`, store.Null(p.UserID))
 	}
-	if p.IsToken() {
-		if p.TokenNS != "" && p.TokenNS != ns {
-			return 0
+	if err == nil {
+		a.builtin, err = store.Strings(db, `SELECT id FROM product WHERE builtin=1`)
+	}
+	if err != nil {
+		slog.Error("roles could not be read; access refused", "principal", p.ID, "err", err)
+		return Access{p: p}
+	}
+	return a
+}
+
+// In returns the rank on a resource: the highest of the global, the namespace's (ns != "") and the product's (product != "", a
+// product id) bindings (AUTH-024, PRD-011, MEM-001..004). There are no deny bindings. Owning a product counts as its admin. On an app
+// of a product, a namespace binding gives viewer at most, except for the built-in product (MEM-003, AUTH-028). With neither ns nor
+// product only global_admin counts. A token gets the lower of its own role and its owner's, and only in its namespace (AUTH-032).
+func (a Access) In(ns, product string) int {
+	r := a.person(ns, product)
+	if ns == "" && product == "" && r < GlobalAdmin {
+		return None
+	}
+	if a.p.IsToken() {
+		if a.p.TokenNS != "" && a.p.TokenNS != ns {
+			return None
 		}
-		r = min(r, Rank(p.TokenRole))
+		r = min(r, Rank(a.p.TokenRole))
 	}
 	return r
 }
 
-// ApproverSet is the pure approver resolution (MEM-007/008): owners plus approver-group members, either source
-// suffices, minus the requester, deduplicated. An empty result means fallback_required.
-func ApproverSet(owners, groupMembers []string, requester string) []string {
-	var out []string
-	for _, id := range append(slices.Clone(owners), groupMembers...) {
-		if id != requester && !slices.Contains(out, id) {
-			out = append(out, id)
-		}
+// person is In without the limits of a token.
+func (a Access) person(ns, product string) int {
+	if a.p.BreakGlass {
+		return GlobalAdmin
 	}
-	slices.Sort(out)
-	return out
+	viewerAtMost := ns != "" && product != "" && !slices.Contains(a.builtin, product)
+	r := None
+	for _, b := range a.bindings {
+		k := b.rank
+		switch {
+		case b.namespace == nil && b.product == nil:
+		case k == GlobalAdmin,
+			b.namespace != nil && *b.namespace != ns,
+			b.product != nil && *b.product != product:
+			continue
+		case b.namespace != nil && viewerAtMost:
+			k = min(k, Viewer)
+		}
+		r = max(r, k)
+	}
+	if a.Owns(product) {
+		r = max(r, Admin)
+	}
+	return r
 }
 
-// Require checks the principal has at least min in ns ("" = global scope).
-func Require(db *sql.DB, p *auth.Principal, ns, min string) error {
-	return RequireIn(db, p, ns, "", min)
-}
+// Global reports whether the principal is a global_admin.
+func (a Access) Global() bool { return a.In("", "") == GlobalAdmin }
 
-// RequireIn is Require over EffectiveIn; 404 when the caller has no role at all on the resource (API-005).
-func RequireIn(db *sql.DB, p *auth.Principal, ns, product, min string) error {
-	r := EffectiveIn(db, p, ns, product)
+// Anywhere reports a role on at least one resource.
+func (a Access) Anywhere() bool {
 	switch {
-	case r >= Rank(min):
+	case a.p.BreakGlass:
+		return true
+	case a.p.IsToken() && a.p.TokenNS != "":
+		return a.In(a.p.TokenNS, "") > None
+	}
+	return len(a.bindings)+len(a.owned) > 0
+}
+
+// Owns reports whether the person owns the product (MEM-004).
+func (a Access) Owns(product string) bool { return slices.Contains(a.owned, product) }
+
+// Via says where a person's role on a product comes from: owner, user for a binding of their own, or group (MEM-011).
+func (a Access) Via(product string) string {
+	switch {
+	case a.Owns(product):
+		return "owner"
+	case slices.ContainsFunc(a.bindings, func(b binding) bool { return b.direct && b.product != nil && *b.product == product }):
+		return "user"
+	}
+	return "group"
+}
+
+// Need reports why the principal has less than the role min on a resource, or nil. Without any role there it is ErrNotFound (API-005),
+// except for the global scope, which is no secret.
+func (a Access) Need(min int, ns, product string) error {
+	r := a.In(ns, product)
+	switch {
+	case r >= min:
 		return nil
-	case r == 0 && (ns != "" || product != ""):
+	case r == None && (ns != "" || product != ""):
 		return ErrNotFound
 	}
 	return ErrForbidden
