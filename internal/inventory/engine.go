@@ -1,38 +1,46 @@
 package inventory
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/KazzyAPI/control-8/internal/auth"
+	"github.com/KazzyAPI/control-8/internal/background"
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
 	"github.com/KazzyAPI/control-8/internal/store"
-	"github.com/KazzyAPI/control-8/internal/targets"
 )
 
-// Engine debounces per stack, recomputes from the informer caches and writes service rows, drift and health (K8S-061).
+// observable selects the stacks that have something in the cluster to look at.
+const observable = `st.runtime='kubernetes' AND st.state IN ('active','failed')`
+
+// Engine recomputes a stack from the informer caches shortly after a change and stores its services, drift and health (K8S-061).
 type Engine struct {
 	DB       *sql.DB
 	Debounce time.Duration
-	Changed  func(stackID string) // called after the DB write, only when something changed
-	mu       sync.Mutex
-	caches   map[string]rt.Cache // by target name
-	timers   map[string]*time.Timer
-	last     map[string]string // fingerprint of the last write per stack
-	stopped  bool
-	subs     map[string][]chan struct{} // rollout waiters by stack (K8S-063)
+	// Changed is called after the state of a stack was stored, and only when it is different.
+	Changed func(stackID string)
+
+	mu      sync.Mutex
+	stopped bool
+	// caches is by target name; the other maps are by stack id. last is the state that was stored last, subs the rollouts that wait
+	// for a change (K8S-063).
+	caches map[string]rt.Cache
+	timers map[string]*time.Timer
+	last   map[string]string
+	subs   map[string][]chan struct{}
 }
 
+// New returns an engine without caches.
 func New(db *sql.DB, debounce time.Duration) *Engine {
 	return &Engine{DB: db, Debounce: debounce, caches: map[string]rt.Cache{}, timers: map[string]*time.Timer{}, last: map[string]string{}, subs: map[string][]chan struct{}{}}
 }
 
-// SetCache installs (or, with nil, drops) the cache of a target.
+// SetCache installs the cache of a target; nil removes it.
 func (e *Engine) SetCache(target string, c rt.Cache) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -43,12 +51,20 @@ func (e *Engine) SetCache(target string, c rt.Cache) {
 	}
 }
 
-// Enqueue schedules a recompute of the stack; further calls inside the debounce window coalesce.
+// Cache returns the informer cache of a target, or nil while it is not watched.
+func (e *Engine) Cache(target string) rt.Cache {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.caches[target]
+}
+
+// Enqueue schedules a recompute of the stack; calls within the debounce time become one. Rollouts are woken at once, because they judge
+// health themselves (K8S-063).
 func (e *Engine) Enqueue(stackID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, c := range e.subs[stackID] {
-		select { // wake rollout waiters at once: they evaluate health themselves (K8S-063)
+		select {
 		case c <- struct{}{}:
 		default:
 		}
@@ -62,32 +78,28 @@ func (e *Engine) Enqueue(stackID string) {
 		stopped := e.stopped
 		e.mu.Unlock()
 		if !stopped {
-			e.Recompute(stackID)
+			background.Guard("inventory", func() { e.Recompute(stackID) })
 		}
 	})
 }
 
-// Cache returns the informer cache of a target, nil while it is not watched.
-func (e *Engine) Cache(target string) rt.Cache {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.caches[target]
-}
-
-// Subscribe returns a channel poked on every informer change of the stack, and its cancel func.
+// Subscribe returns a channel that is poked on every change of the stack, and the function that ends it.
 func (e *Engine) Subscribe(stackID string) (<-chan struct{}, func()) {
 	c := make(chan struct{}, 1)
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.subs[stackID] = append(e.subs[stackID], c)
-	e.mu.Unlock()
 	return c, func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.subs[stackID] = slices.DeleteFunc(e.subs[stackID], func(x chan struct{}) bool { return x == c })
+		if len(e.subs[stackID]) == 0 {
+			delete(e.subs, stackID)
+		}
 	}
 }
 
-// Stop cancels pending recomputes.
+// Stop cancels the recomputes that are still waiting.
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -97,170 +109,119 @@ func (e *Engine) Stop() {
 	}
 }
 
-func (e *Engine) stackIDs(q string, args ...any) (ids []string) {
-	rows, err := e.DB.Query(q, args...)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		rows.Scan(&id)
-		ids = append(ids, id)
-	}
-	return
-}
-
-// EnqueueTarget recomputes every observable stack of a target (after (re)start of its informers).
+// EnqueueTarget recomputes every stack of a target, after its informers started.
 func (e *Engine) EnqueueTarget(target string) {
-	for _, id := range e.stackIDs(`SELECT st.id FROM stack st JOIN target t ON t.id=st.target_id WHERE t.name=? AND st.runtime='kubernetes' AND st.state IN ('active','failed')`, target) {
+	ids, err := store.Strings(e.DB, `SELECT st.id FROM stack st JOIN target t ON t.id=st.target_id WHERE t.name=? AND `+observable, target)
+	if err != nil {
+		slog.Error("inventory: stacks of a target could not be read", "target", target, "err", err)
+	}
+	for _, id := range ids {
 		e.Enqueue(id)
 	}
 }
 
-// MarkUnknown sets health unknown on the target's stacks and keeps their last services and drift (K8S-065).
+// MarkUnknown gives the stacks of a target that is out of reach the health unknown; their last services and drift stay (K8S-065).
 func (e *Engine) MarkUnknown(target string) {
-	for _, id := range e.stackIDs(`UPDATE stack SET health='unknown' WHERE health!='unknown' AND runtime='kubernetes'
-		AND target_id=(SELECT id FROM target WHERE name=?) RETURNING id`, target) {
+	ids, err := store.Strings(e.DB, `UPDATE stack SET health='unknown' WHERE health!='unknown' AND runtime='kubernetes'
+		AND target_id=(SELECT id FROM target WHERE name=?) RETURNING id`, target)
+	if err != nil {
+		slog.Error("inventory: stacks could not be marked unknown", "target", target, "err", err)
+	}
+	for _, id := range ids {
 		e.mu.Lock()
 		delete(e.last, id)
 		e.mu.Unlock()
-		if e.Changed != nil {
-			e.Changed(id)
-		}
+		e.changed(id)
 	}
 }
 
-// Recompute reads the stack's cached objects and rewrites its observed state; it publishes only on change.
-func (e *Engine) Recompute(stackID string) {
-	var tname string
-	var desired int
-	var frozen bool
-	if e.DB.QueryRow(`SELECT t.name,st.desired_revision,st.rollout_frozen FROM stack st JOIN target t ON t.id=st.target_id
-		WHERE st.id=? AND st.runtime='kubernetes' AND st.state IN ('active','failed') AND st.desired_revision IS NOT NULL`, stackID).Scan(&tname, &desired, &frozen) != nil {
-		return
+func (e *Engine) changed(id string) {
+	if e.Changed != nil {
+		e.Changed(id)
 	}
-	e.mu.Lock()
-	c := e.caches[tname]
-	e.mu.Unlock()
-	if c == nil {
-		return
-	}
-	var inv, rendered, dbs string
-	var running bool
-	if e.DB.QueryRow(`SELECT inventory,rendered,database_services,EXISTS(SELECT 1 FROM deployment WHERE stack_id=? AND status IN ('queued','running'))
-		FROM revision WHERE stack_id=? AND number=?`, stackID, stackID, desired).Scan(&inv, &rendered, &dbs, &running) != nil {
-		return
-	}
-	in := Input{Revision: desired, Frozen: frozen, Progressing: running, Cached: c.Objects(stackID)}
-	json.Unmarshal([]byte(inv), &in.Inventory)
-	json.Unmarshal([]byte(rendered), &in.Rendered)
-	json.Unmarshal([]byte(dbs), &in.Databases)
-	res := Compute(in)
+}
 
-	fp, _ := json.Marshal(res)
+// Recompute works out the state of one stack from the cache and stores it. A stack that has nothing to observe, or whose target is not
+// watched, keeps what is stored, and is stored again when it can be observed next.
+func (e *Engine) Recompute(stackID string) {
+	in, err := e.input(stackID)
+	if errors.Is(err, sql.ErrNoRows) {
+		e.mu.Lock()
+		delete(e.last, stackID)
+		e.mu.Unlock()
+		return
+	}
+	var res Result
+	var state []byte
+	if err == nil {
+		res = Compute(in)
+		state, err = json.Marshal(res)
+	}
+	if err != nil {
+		slog.Error("inventory: a stack could not be read", "stack", stackID, "err", err)
+		return
+	}
 	e.mu.Lock()
-	same := e.last[stackID] == string(fp)
-	e.last[stackID] = string(fp)
+	same := e.last[stackID] == string(state)
 	e.mu.Unlock()
 	now := store.Ts(time.Now())
 	if same {
-		e.DB.Exec(`UPDATE stack SET observed_at=? WHERE id=?`, now, stackID)
+		_, err = e.DB.Exec(`UPDATE stack SET observed_at=? WHERE id=?`, now, stackID)
+	} else {
+		err = e.write(stackID, res, now)
+	}
+	if err != nil {
+		slog.Error("inventory: a stack could not be stored", "stack", stackID, "err", err)
 		return
 	}
-	if err := e.write(stackID, res, now); err != nil {
-		slog.Error("inventory write", "stack", stackID, "err", err)
-		return
+	if !same {
+		e.mu.Lock()
+		e.last[stackID] = string(state)
+		e.mu.Unlock()
+		e.changed(stackID)
 	}
-	if e.Changed != nil {
-		e.Changed(stackID)
+}
+
+// input reads the desired revision of a stack and its cached objects; sql.ErrNoRows means there is nothing to compute.
+func (e *Engine) input(stackID string) (Input, error) {
+	var in Input
+	var target, inventory, rendered, databases string
+	err := e.DB.QueryRow(`SELECT t.name, st.desired_revision, st.rollout_frozen, r.inventory, r.rendered, r.database_services,
+		EXISTS(SELECT 1 FROM deployment d WHERE d.stack_id=st.id AND d.status IN ('queued','running'))
+		FROM stack st JOIN target t ON t.id=st.target_id JOIN revision r ON r.stack_id=st.id AND r.number=st.desired_revision
+		WHERE st.id=? AND `+observable, stackID).Scan(&target, &in.Revision, &in.Frozen, &inventory, &rendered, &databases, &in.Progressing)
+	if err != nil {
+		return in, err
 	}
+	c := e.Cache(target)
+	if c == nil {
+		return in, sql.ErrNoRows
+	}
+	in.Cached = c.Objects(stackID)
+	return in, errors.Join(json.Unmarshal([]byte(inventory), &in.Inventory), json.Unmarshal([]byte(rendered), &in.Rendered),
+		json.Unmarshal([]byte(databases), &in.Databases))
 }
 
 func (e *Engine) write(id string, r Result, now string) error {
-	tx, err := e.DB.Begin()
+	drift, err := json.Marshal(r.Drift)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM service WHERE stack_id=?`, id); err != nil {
-		return err
-	}
-	for _, s := range r.Services {
-		ctr, _ := json.Marshal(s.Containers)
-		if _, err := tx.Exec(`INSERT INTO service(id,stack_id,name,kind,desired_replicas,ready_replicas,image_ref,image_id,state,health,is_database,containers,observed_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, auth.NewID("svc"), id, s.Name, s.Kind, s.Desired, s.Ready, s.ImageRef, s.ImageID, s.State, s.Health, s.IsDatabase, string(ctr), now); err != nil {
+	return store.Tx(e.DB, func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM service WHERE stack_id=?`, id); err != nil {
 			return err
 		}
-	}
-	drift, _ := json.Marshal(r.Drift)
-	if _, err := tx.Exec(`UPDATE stack SET drift=?,health=?,observed_at=? WHERE id=?`, string(drift), r.Health, now, id); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// Manager runs the informers of every target: start when reachable, stop and mark stacks unknown when not,
-// restart on recovery (K8S-060, 064, 065).
-type Manager struct {
-	E       *Engine
-	Targets *targets.Checker
-	Drivers func(target string) (rt.Driver, error)
-	Resync  time.Duration
-	Every   time.Duration // C8_TARGET_CHECK: reachability re-check and list-poll interval
-}
-
-func (m *Manager) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	for _, t := range m.Targets.List() {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for sleep(ctx, 0) {
-				if cur, _ := m.Targets.Get(t.Name); cur.Reachable {
-					m.session(ctx, t.Name)
-				}
-				if !sleep(ctx, m.Every) {
-					return
-				}
+		for _, s := range r.Services {
+			containers, err := json.Marshal(s.Containers)
+			if err != nil {
+				return err
 			}
-		}()
-	}
-	wg.Wait()
-	m.E.Stop()
-}
-
-func sleep(ctx context.Context, d time.Duration) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	case <-time.After(d):
-		return true
-	}
-}
-
-func (m *Manager) session(ctx context.Context, name string) {
-	sctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	d, err := m.Drivers(name)
-	if err != nil {
-		return
-	}
-	c, err := d.Watch(sctx, rt.WatchOptions{Resync: m.Resync, Poll: m.Every, Enqueue: m.E.Enqueue})
-	if err != nil {
-		slog.Warn("informer start failed", "target", name, "err", err)
-		return
-	}
-	m.E.SetCache(name, c)
-	m.Targets.SetSync(name, c.Sync())
-	m.E.EnqueueTarget(name)
-	for sleep(sctx, m.Every) {
-		if cur, _ := m.Targets.Get(name); !cur.Reachable {
-			break
+			if _, err := tx.Exec(`INSERT INTO service(id,stack_id,name,kind,desired_replicas,ready_replicas,image_ref,image_id,state,health,is_database,containers,observed_at)
+				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, auth.NewID("svc"), id, s.Name, s.Kind, s.Desired, s.Ready, s.ImageRef, s.ImageID, s.State, s.Health, s.IsDatabase, string(containers), now); err != nil {
+				return err
+			}
 		}
-	}
-	m.E.SetCache(name, nil)
-	if ctx.Err() == nil {
-		m.E.MarkUnknown(name)
-	}
+		_, err := tx.Exec(`UPDATE stack SET drift=?,health=?,observed_at=? WHERE id=?`, string(drift), r.Health, now, id)
+		return err
+	})
 }

@@ -44,6 +44,7 @@ func m6env(t *testing.T) (e *env, admin, op, viewer, other map[string]string) {
 }
 
 // K8S-004, API-005, DOM-009, DOM-005, R-8: stack create/delete, events, asset delete with stacks.
+// An app with stacks stays, and an operator deletes a draft.
 func TestK8S004_StackLifecycle(t *testing.T) {
 	e, admin, op, viewer, other := m6env(t)
 	sub, _, _ := e.s.bus.Subscribe(nil)
@@ -57,8 +58,8 @@ func TestK8S004_StackLifecycle(t *testing.T) {
 		want int
 	}{
 		{viewer, good, 403}, {other, good, 404},
-		{op, `{"slug":"s1","asset":"web","target":"home","runtime":"docker"}`, 400}, // runtime_target_mismatch
-		{op, `{"slug":"s1","asset":"gitops","target":"home"}`, 409},                 // argo_managed
+		{op, `{"slug":"s1","asset":"web","target":"home","runtime":"docker"}`, 400},
+		{op, `{"slug":"s1","asset":"gitops","target":"home"}`, 409},
 		{op, `{"slug":"s1","asset":"nope","target":"home"}`, 400},
 		{op, `{"slug":"s1","asset":"web","target":"nope"}`, 400},
 		{op, good, 201}, {op, good, 409},
@@ -96,11 +97,9 @@ func TestK8S004_StackLifecycle(t *testing.T) {
 	if got == nil || !e.s.visible(&auth.Principal{ID: "u", Groups: []string{"va"}}, *got) || e.s.visible(&auth.Principal{ID: "u2"}, *got) {
 		t.Fatalf("stack.updated %+v", got)
 	}
-	// asset with stacks cannot be deleted
 	if w := e.do("DELETE", "/api/v1/namespaces/a/assets/web", "", admin); w.Code != 409 {
 		t.Fatalf("asset delete with stack = %d", w.Code)
 	}
-	// draft delete: operator ok, viewer 403; stack.removed published
 	if w := e.do("DELETE", "/api/v1/namespaces/a/stacks/s1", "", viewer); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
@@ -119,12 +118,13 @@ func TestK8S004_StackLifecycle(t *testing.T) {
 			t.Errorf("audit %s", a)
 		}
 	}
-	if e.audits("stack.create", "denied") != 2 || e.audits("stack.create", "failed") != 3 {
+	if e.audits("stack.create", "denied") != 2 || e.audits("stack.create", "failed") != 5 {
 		t.Errorf("stack.create denied/failed audits: %d/%d", e.audits("stack.create", "denied"), e.audits("stack.create", "failed"))
 	}
 }
 
 // K8S-020..026, POL-R12..R14, R7, R4, API-003 revision rules, DOM-002, revision.created event, diff.
+// The first database of a stack needs approval (POL-R9).
 func TestK8S022_RevisionRenderAndPolicy(t *testing.T) {
 	e, _, op, viewer, other := m6env(t)
 	e.do("POST", "/api/v1/namespaces/a/stacks", `{"slug":"s1","asset":"web","target":"home"}`, op)
@@ -160,7 +160,6 @@ func TestK8S022_RevisionRenderAndPolicy(t *testing.T) {
 		tpl["control-8/managed"] != "true" || tpl["control-8/revision"] != nil || len(sel) != 1 {
 		t.Fatalf("labels %v %v %v", md, tpl, sel)
 	}
-	// first apply of a database workload needs approval (POL-R9)
 	_, rdb, _ := post(op, body("as_is", strings.Replace(sprintfM6("1", "", ""), "ghcr.io/acme/web", "postgres", 1)))
 	if !rdb.Policy.RequiresApproval {
 		t.Fatalf("db approval: %+v", rdb.Policy)
@@ -248,6 +247,7 @@ func TestK8S022_RevisionRenderAndPolicy(t *testing.T) {
 func jsonNum(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 // 05 policy endpoints: roles, merge, audit old/new, namespace policy cannot widen global.
+// The rules count when a revision is made.
 func TestPOL_PolicyEndpoints(t *testing.T) {
 	e, admin, op, viewer, other := m6env(t)
 	aa := e.user("aa", `["aa"]`)
@@ -268,7 +268,6 @@ func TestPOL_PolicyEndpoints(t *testing.T) {
 	if w := e.do("PUT", "/api/v1/policies/global", `{"bogus":1}`, admin); w.Code != 400 {
 		t.Fatal(w.Code)
 	}
-	// namespace policy: admin only, viewer reads, cannot widen
 	np := "/api/v1/namespaces/a/policy"
 	if w := e.do("PUT", np, `{"allowed_registries":["ghcr.io/acme/"]}`, op); w.Code != 403 {
 		t.Fatal(w.Code)
@@ -294,7 +293,6 @@ func TestPOL_PolicyEndpoints(t *testing.T) {
 	if len(eff.Registries) != 1 || eff.Registries[0] != "ghcr.io/acme/" || len(eff.Labels) != 1 || len(eff.Profiles) != 2 {
 		t.Fatalf("%+v", eff)
 	}
-	// effective rules apply at revision create
 	w := e.do("POST", "/api/v1/namespaces/a/stacks/s1/revisions", `{"safety_profile":"as_is","manifests":`+jsonStr(sprintfM6("1", "", "")+"")+`}`, op)
 	if !strings.Contains(w.Body.String(), "label_missing") {
 		t.Fatalf("required label not enforced: %s", w.Body)

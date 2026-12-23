@@ -10,7 +10,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	dynfake "k8s.io/client-go/dynamic/fake"
@@ -18,21 +17,6 @@ import (
 
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
 )
-
-func fakeDyn() *dynfake.FakeDynamicClient {
-	lk := map[schema.GroupVersionResource]string{}
-	for _, g := range watchedGVRs {
-		lk[g] = map[string]string{"pods": "PodList"}[g.Resource]
-		if lk[g] == "" {
-			for k, v := range kinds {
-				if v.resource == g.Resource {
-					lk[g] = k + "List"
-				}
-			}
-		}
-	}
-	return dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lk)
-}
 
 var depGVR = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 
@@ -80,8 +64,9 @@ func lists(f *dynfake.FakeDynamicClient) (n int) {
 }
 
 // K8S-060, K8S-061: an update arrives through the informer watch, enqueues the stack id, and costs no API list.
+// The fake watch may attach just after the first list, so the test tries until an event lands.
 func TestK8S061_InformerEnqueuesWithoutListing(t *testing.T) {
-	f := fakeDyn()
+	f := fakeCluster()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	res := f.Resource(depGVR).Namespace("shop")
@@ -98,7 +83,7 @@ func TestK8S061_InformerEnqueuesWithoutListing(t *testing.T) {
 	}
 	sk.drain()
 	before := lists(f)
-	for i := 2; ; i++ { // the fake watch may attach just after the first list: retry until an event lands
+	for i := 2; ; i++ {
 		res.Update(ctx, dep(string(rune('0'+i)), string(rune('0'+i))), metav1.UpdateOptions{})
 		select {
 		case <-sk.ch:
@@ -117,7 +102,7 @@ func TestK8S061_InformerEnqueuesWithoutListing(t *testing.T) {
 
 // K8S-064: watch forbidden by RBAC -> list-poll fallback, sync "polling", changes and deletes still enqueue.
 func TestK8S064_PollFallbackWhenWatchForbidden(t *testing.T) {
-	f := fakeDyn()
+	f := fakeCluster()
 	f.PrependWatchReactor("*", func(a ktesting.Action) (bool, watch.Interface, error) {
 		return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), "", errors.New("watch not allowed"))
 	})
@@ -130,7 +115,7 @@ func TestK8S064_PollFallbackWhenWatchForbidden(t *testing.T) {
 	if err != nil || c.Sync() != "polling" {
 		t.Fatalf("%v %v", err, c)
 	}
-	sk.wait(t) // first poll sees the object
+	sk.wait(t)
 	sk.drain()
 	res.Update(ctx, dep("3", "2"), metav1.UpdateOptions{})
 	sk.wait(t)

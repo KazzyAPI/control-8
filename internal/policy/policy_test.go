@@ -28,10 +28,11 @@ func dep(extra, image, cext string) string { return fmt.Sprintf(deploy, extra, i
 // Table test per rule: POL-R1..R4, R6, R7, R9, R12..R14.
 func TestPolicyRules(t *testing.T) {
 	cases := []struct {
-		name  string
-		edit  func(*Rules, *Input)
-		yaml  string
-		want  string // violation rule, "" = allowed
+		name string
+		edit func(*Rules, *Input)
+		yaml string
+		// want is the violated rule, or "" when it is allowed.
+		want  string
 		appr  bool
 		wantN string
 	}{
@@ -60,6 +61,7 @@ func TestPolicyRules(t *testing.T) {
 		{"R12 namespace kind", nil, "apiVersion: v1\nkind: Namespace\nmetadata: {name: a}\n", "kind_not_allowed", false, ""},
 		{"R13 kube-system", func(_ *Rules, i *Input) { i.K8sNamespace = "kube-system" }, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", "namespace_not_allowed", false, ""},
 		{"R13 default", func(_ *Rules, i *Input) { i.K8sNamespace = "default" }, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", "namespace_not_allowed", false, ""},
+		{"R13 home of Control 8", func(_ *Rules, i *Input) { i.K8sNamespace, i.Home = "control8", "control8" }, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", "namespace_not_allowed", false, ""},
 		{"R13 allow-list", func(r *Rules, i *Input) { r.AllowedK8sNamespaces = []string{"team-*"}; i.K8sNamespace = "shop" }, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", "namespace_not_allowed", false, ""},
 		{"R13 glob ok", func(r *Rules, i *Input) { r.AllowedK8sNamespaces = []string{"sh*"} }, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n", "", false, ""},
 		{"K8S-022 manifest ns", nil, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a, namespace: other}\n", "namespace_not_allowed", false, ""},

@@ -23,6 +23,7 @@ const kindManifest = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: we
 
 // M9 acceptance on kind: scale -> stack change with new ready count within 2 s; delete -> service_missing;
 // set image -> image_mismatch. (K8S-061, K8S-062). Needs `make kind-up`; not run when the Docker daemon is down.
+// Events are due within 2 seconds, and starting pods on kind takes longer than that.
 func TestKindM9_ScaleDeleteImage(t *testing.T) {
 	path := os.Getenv("KUBECONFIG")
 	if path == "" {
@@ -76,7 +77,7 @@ func TestKindM9_ScaleDeleteImage(t *testing.T) {
 	patch(`{"spec":{"replicas":2}}`)
 	start := time.Now()
 	until("scaled", func() bool { _, _, r := state(); return r == 2 })
-	if time.Since(start) > 15*time.Second { // 2 s debounce+event budget; pod start time dominates on kind
+	if time.Since(start) > 15*time.Second {
 		t.Logf("slow scale: %s", time.Since(start))
 	}
 	patch(`{"spec":{"template":{"spec":{"containers":[{"name":"web","image":"registry.k8s.io/pause:3.10"}]}}}}`)

@@ -53,7 +53,7 @@ Managed rollout is a conscious, bounded exception to "Control 8 does not do roll
 
 ## Authentication
 
-No custom identity product. **OIDC** with **Authentik** as the reference IdP (others like Keycloak, Authelia should work), plus optional **local break-glass**. IdP groups → namespace roles; each namespace names its owning product group as approvers.
+No custom identity product. The company's own provider: any **OpenID Connect** provider or **GitHub** (D-180), plus optional **local break-glass**. IdP groups → namespace roles; each namespace names its owning product group as approvers.
 
 ## API and UI
 

@@ -17,31 +17,37 @@ import (
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
 )
 
-const managedSelector = "control-8/managed=true"
+const (
+	managedSelector = managedLabel + "=true"
+	syncTimeout     = 10 * time.Second
+)
 
-// watchedGVRs: the K8S-021 workload kinds plus Pod (K8S-060).
-var watchedGVRs = func() (out []schema.GroupVersionResource) {
-	for k := range workloads {
-		gv, _ := schema.ParseGroupVersion(kinds[k].apiVersion)
-		out = append(out, gv.WithResource(kinds[k].resource))
+// watchedGVRs are the workload kinds and pods (K8S-060).
+var watchedGVRs = func() []schema.GroupVersionResource {
+	out := []schema.GroupVersionResource{{Version: "v1", Resource: "pods"}}
+	for _, k := range kinds {
+		if k.workload {
+			out = append(out, k.gvr())
+		}
 	}
-	return append(out, schema.GroupVersionResource{Version: "v1", Resource: "pods"})
+	return out
 }()
 
+// stores is the runtime.Cache over one store per watched kind.
 type stores struct {
-	l       []cache.Store
+	all     []cache.Store
 	polling atomic.Bool
 }
 
-func (c *stores) Objects(stackID string) (out []map[string]any) {
-	for _, s := range c.l {
+func (c *stores) Objects(stackID string) (out []rt.Object) {
+	for _, s := range c.all {
 		for _, o := range s.List() {
-			if u, ok := o.(*unstructured.Unstructured); ok && u.GetLabels()["control-8/stack"] == stackID {
+			if u, ok := o.(*unstructured.Unstructured); ok && u.GetLabels()[stackLabel] == stackID {
 				out = append(out, u.Object)
 			}
 		}
 	}
-	return
+	return out
 }
 
 func (c *stores) Sync() string {
@@ -51,7 +57,7 @@ func (c *stores) Sync() string {
 	return "watching"
 }
 
-// canWatch probes the watch verb; only "not permitted" selects the polling fallback (K8S-064).
+// canWatch tries the watch verb. Only a refusal selects the polling fallback (K8S-064); any other error is left to the informer.
 func canWatch(ctx context.Context, r dynamic.NamespaceableResourceInterface) bool {
 	one := int64(1)
 	w, err := r.Watch(ctx, metav1.ListOptions{LabelSelector: managedSelector, TimeoutSeconds: &one})
@@ -62,27 +68,16 @@ func canWatch(ctx context.Context, r dynamic.NamespaceableResourceInterface) boo
 	return true
 }
 
-// poll lists the kind every `every` into st and enqueues the stacks whose objects changed or vanished.
-func poll(ctx context.Context, r dynamic.NamespaceableResourceInterface, st cache.Store, every time.Duration, enq func(any)) {
+// poller keeps one store up to date by listing, for a kind that may not be watched.
+type poller struct {
+	resource dynamic.NamespaceableResourceInterface
+	store    cache.Store
+	changed  func(any)
+}
+
+func (p poller) run(ctx context.Context, every time.Duration) {
 	for {
-		if l, err := r.List(ctx, metav1.ListOptions{LabelSelector: managedSelector}); err == nil {
-			seen := map[string]bool{}
-			for i := range l.Items {
-				u := &l.Items[i]
-				k, _ := cache.MetaNamespaceKeyFunc(u)
-				seen[k] = true
-				if old, ok, _ := st.GetByKey(k); !ok || old.(*unstructured.Unstructured).GetResourceVersion() != u.GetResourceVersion() {
-					enq(u)
-				}
-				st.Update(u)
-			}
-			for _, o := range st.List() {
-				if k, _ := cache.MetaNamespaceKeyFunc(o); !seen[k] {
-					st.Delete(o)
-					enq(o)
-				}
-			}
-		} else {
+		if err := p.list(ctx); err != nil {
 			slog.Warn("informer_degraded", "err", err)
 		}
 		select {
@@ -93,15 +88,55 @@ func poll(ctx context.Context, r dynamic.NamespaceableResourceInterface, st cach
 	}
 }
 
-// Watch starts one shared dynamic informer factory (label control-8/managed=true, cluster-wide) and returns
-// once the caches synced or 10 s passed. A kind whose watch is forbidden is list-polled instead.
+// list replaces the store's contents and reports every object that is new, changed or gone.
+func (p poller) list(ctx context.Context) error {
+	l, err := p.resource.List(ctx, metav1.ListOptions{LabelSelector: managedSelector})
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for i := range l.Items {
+		u := &l.Items[i]
+		key, err := cache.MetaNamespaceKeyFunc(u)
+		if err != nil {
+			return err
+		}
+		seen[key] = true
+		old, found, err := p.store.GetByKey(key)
+		if err != nil {
+			return err
+		}
+		if prev, ok := old.(*unstructured.Unstructured); !found || !ok || prev.GetResourceVersion() != u.GetResourceVersion() {
+			p.changed(u)
+		}
+		if err := p.store.Update(u); err != nil {
+			return err
+		}
+	}
+	for _, o := range p.store.List() {
+		key, err := cache.MetaNamespaceKeyFunc(o)
+		if err != nil {
+			return err
+		}
+		if !seen[key] {
+			if err := p.store.Delete(o); err != nil {
+				return err
+			}
+			p.changed(o)
+		}
+	}
+	return nil
+}
+
+// Watch starts one shared informer per watched kind, for the objects of Control 8 in every namespace. It returns once they have synced
+// or after syncTimeout. A kind that may not be watched is listed every o.Poll instead.
 func (d *Driver) Watch(ctx context.Context, o rt.WatchOptions) (rt.Cache, error) {
-	enq := func(obj any) {
+	changed := func(obj any) {
 		if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 			obj = t.Obj
 		}
-		if u, ok := obj.(*unstructured.Unstructured); ok && u.GetLabels()["control-8/stack"] != "" {
-			o.Enqueue(u.GetLabels()["control-8/stack"])
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GetLabels()[stackLabel] != "" {
+			o.Enqueue(u.GetLabels()[stackLabel])
 		}
 	}
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(d.dyn, o.Resync, metav1.NamespaceAll,
@@ -109,23 +144,32 @@ func (d *Driver) Watch(ctx context.Context, o rt.WatchOptions) (rt.Cache, error)
 	c := &stores{}
 	var synced []cache.InformerSynced
 	for _, g := range watchedGVRs {
-		if !canWatch(ctx, d.dyn.Resource(g)) {
+		res := d.dyn.Resource(g)
+		if !canWatch(ctx, res) {
 			slog.Warn("informer_degraded", "resource", g.Resource, "reason", "watch not permitted")
-			st := cache.NewStore(cache.MetaNamespaceKeyFunc)
+			p := poller{resource: res, store: cache.NewStore(cache.MetaNamespaceKeyFunc), changed: changed}
 			c.polling.Store(true)
-			c.l = append(c.l, st)
-			go poll(ctx, d.dyn.Resource(g), st, o.Poll, enq)
+			c.all = append(c.all, p.store)
+			go p.run(ctx, o.Poll)
 			continue
 		}
 		inf := factory.ForResource(g).Informer()
-		inf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: enq, DeleteFunc: enq, UpdateFunc: func(_, n any) { enq(n) }})
-		c.l = append(c.l, inf.GetStore())
+		if _, err := inf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: changed, DeleteFunc: changed,
+			UpdateFunc: func(_, now any) { changed(now) }}); err != nil {
+			return nil, err
+		}
+		c.all = append(c.all, inf.GetStore())
 		synced = append(synced, inf.HasSynced)
 	}
 	factory.Start(ctx.Done())
-	go func() { <-ctx.Done(); factory.Shutdown() }()
-	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	go func() {
+		<-ctx.Done()
+		factory.Shutdown()
+	}()
+	sctx, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
-	cache.WaitForCacheSync(sctx.Done(), synced...)
+	if !cache.WaitForCacheSync(sctx.Done(), synced...) {
+		slog.Warn("informers not synced yet; the state fills in as they catch up")
+	}
 	return c, nil
 }

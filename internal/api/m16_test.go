@@ -25,12 +25,12 @@ func TestUI005_SecurityHeaders(t *testing.T) {
 	}
 	defer db.Close()
 	cfg := &config.Config{PublicURL: "http://localhost:8000", EventsMaxConns: 5, EventsReplay: 10}
-	h := New(db, slog.New(slog.NewJSONHandler(io.Discard, nil)), cfg, nil, nil)
+	h := New(t.Context(), db, slog.New(slog.NewJSONHandler(io.Discard, nil)), cfg, nil, nil)
 	for _, p := range []string{"/", "/some/spa/route", "/healthz", "/api/v1/me", "/api/v1/nope", "/auth/nope"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", p, nil))
 		for k, v := range map[string]string{
-			"Content-Security-Policy": "default-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+			"Content-Security-Policy": "default-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 			"X-Content-Type-Options":  "nosniff",
 			"Referrer-Policy":         "no-referrer",
 			"X-Frame-Options":         "DENY",
@@ -44,6 +44,7 @@ func TestUI005_SecurityHeaders(t *testing.T) {
 
 // AUTH-043, AUTH-030, K8S-001, M5, M16: no secret, token plaintext/hash, kubeconfig or deployment
 // output in any response, event, log line or DB row.
+// REST may carry the output of a deployment, events may not. The hash of a token is stored (AUTH-031) and never returned or published.
 func TestAUTH043_NoSecretsAnywhere(t *testing.T) {
 	m := newM7(t)
 	const (
@@ -54,7 +55,7 @@ func TestAUTH043_NoSecretsAnywhere(t *testing.T) {
 	addOwner(m.env, "sub1", `["ops"]`)
 	syncTokens(t, m.env, auth.TokenDef{Name: "ci", OwnerSub: "sub1", Role: "viewer", SHA256: hash, ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
 	bearer := map[string]string{"Authorization": "Bearer " + plain}
-	m.s.db.Exec(`UPDATE target SET last_error=? WHERE name='home'`, "kubeconfig_invalid") // content is never stored; only the fixed text
+	m.s.db.Exec(`UPDATE target SET last_error=? WHERE name='home'`, "kubeconfig_invalid")
 
 	sub, _, _ := m.s.bus.Subscribe(nil)
 	m.revision(cm)
@@ -71,7 +72,7 @@ func TestAUTH043_NoSecretsAnywhere(t *testing.T) {
 			out.WriteString(m.do("GET", p, "", h).Body.String())
 		}
 	}
-	out.WriteString(m.do("GET", "/api/v1/deployments/"+d["id"].(string), "", m.admin).Body.String()) // REST may carry output
+	out.WriteString(m.do("GET", "/api/v1/deployments/"+d["id"].(string), "", m.admin).Body.String())
 
 	// events: AUTH-043 payloads never carry deployment output
 	var ev bytes.Buffer
@@ -92,7 +93,6 @@ func TestAUTH043_NoSecretsAnywhere(t *testing.T) {
 			}
 		}
 	}
-	// the token hash is stored (AUTH-031) but never returned or published
 	for name, text := range map[string]string{"responses": out.String(), "events": ev.String(), "log": m.log.String()} {
 		if strings.Contains(text, hash) {
 			t.Errorf("%s contain the token hash", name)

@@ -69,6 +69,7 @@ func kinds(r Result) (out []string) {
 }
 
 // K8S-062, K8S-061: Compute is a pure function over cached objects; one case per drift kind and health.
+// The image id comes from a ready pod that the selector of the workload matches.
 func TestK8S062_ComputeTable(t *testing.T) {
 	base := fixture(t)
 	cases := []struct {
@@ -119,7 +120,6 @@ func TestK8S062_ComputeTable(t *testing.T) {
 			}
 		})
 	}
-	// image_id comes from a ready pod selected by the workload selector (K8S-062)
 	in := base
 	in.Cached = cached(in, 3, nil)
 	if id := Compute(in).Services[0].ImageID; id == nil || *id != "ghcr.io/acme/web@sha256:aa" {
@@ -142,10 +142,9 @@ func (c *fakeCache) Sync() string { return c.sync }
 
 type fakeDrv struct {
 	rt.Driver
-	mu      sync.Mutex
-	starts  int
-	cache   *fakeCache
-	stopped chan struct{}
+	mu     sync.Mutex
+	starts int
+	cache  *fakeCache
 }
 
 func (d *fakeDrv) Watch(ctx context.Context, o rt.WatchOptions) (rt.Cache, error) {
@@ -194,6 +193,8 @@ func newDB(t *testing.T, in Input) *Engine {
 }
 
 // K8S-061: recompute writes service rows + drift + health and signals Changed only when something changed.
+// Many changes at once are one computation. While the target is unreachable the services stay, the health is unknown and one event says
+// so (K8S-065); afterwards they are computed again.
 func TestK8S061_EngineWritesOnlyOnChange(t *testing.T) {
 	in := fixture(t)
 	e := newDB(t, in)
@@ -202,7 +203,7 @@ func TestK8S061_EngineWritesOnlyOnChange(t *testing.T) {
 	changed := make(chan string, 10)
 	e.Changed = func(id string) { changed <- id }
 	e.Enqueue("stk_1")
-	e.Enqueue("stk_1") // coalesced
+	e.Enqueue("stk_1")
 	wait := func() {
 		select {
 		case <-changed:
@@ -218,7 +219,7 @@ func TestK8S061_EngineWritesOnlyOnChange(t *testing.T) {
 	if health != "healthy" || n != 1 || len(changed) != 0 {
 		t.Fatalf("health=%s rows=%d pending=%d", health, n, len(changed))
 	}
-	e.Recompute("stk_1") // nothing changed: no event
+	e.Recompute("stk_1")
 	c.mu.Lock()
 	c.objs["stk_1"] = cached(in, 1, nil)
 	c.mu.Unlock()
@@ -228,7 +229,6 @@ func TestK8S061_EngineWritesOnlyOnChange(t *testing.T) {
 	if health != "degraded" || len(changed) != 0 {
 		t.Fatalf("health=%s pending=%d", health, len(changed))
 	}
-	// K8S-065: unreachable keeps services, flips health, publishes once; recovery recomputes
 	e.MarkUnknown("home")
 	wait()
 	e.DB.QueryRow(`SELECT health FROM stack WHERE id='stk_1'`).Scan(&health)
@@ -252,7 +252,7 @@ func TestK8S064_ManagerSyncDownRecovery(t *testing.T) {
 	e := newDB(t, in)
 	drv := &fakeDrv{cache: &fakeCache{objs: map[string][]map[string]any{"stk_1": cached(in, 3, nil)}, sync: "polling"}}
 	v := &fakeV{}
-	tc := targets.NewChecker([]targets.Spec{{ID: "tgt_1", Name: "home", Kind: "kubernetes", Tier: "non-prod", KubeAuth: "in_cluster"}},
+	tc := targets.NewChecker([]targets.Spec{{ID: "tgt_1", Name: "home", Kind: "kubernetes", Tier: "non-prod", KubeRef: targets.KubeRef{KubeAuth: "in_cluster"}}},
 		func(targets.Spec) (targets.Versioner, error) { return v, nil })
 	var mu sync.Mutex
 	var syncs []string

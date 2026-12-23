@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/KazzyAPI/control-8/internal/background"
 	"github.com/KazzyAPI/control-8/internal/inventory"
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
 	k8s "github.com/KazzyAPI/control-8/internal/runtime/kubernetes"
@@ -35,6 +36,7 @@ func (f *failNthApply) Apply(ctx context.Context, p rt.Plan) (string, error) {
 // M11 acceptance on kind (K8S-050..055): good tag -> healthy N+1; non-existent tag -> rolled back to N with the
 // old image running; rollback also failing -> rollback_failed, frozen, 409 until an admin deploy succeeds;
 // repo change -> 400. Same-repository tags of registry.k8s.io/pause stand in for a local registry (D-85).
+// Revision 2 is the same as revision 1. In the end the rollback fails as well: the hook breaks the second Apply of that update.
 func TestKindM11_ManagedRollout(t *testing.T) {
 	path := os.Getenv("KUBECONFIG")
 	if path == "" {
@@ -48,7 +50,7 @@ func TestKindM11_ManagedRollout(t *testing.T) {
 	m := newM10(t)
 	drv := &failNthApply{Driver: k8s.NewDriver(dyn)}
 	m.s.drivers = func(string) (rt.Driver, error) { return drv, nil }
-	m.s.now, m.s.tick = time.Now, realTick
+	m.s.now, m.s.tick, m.timeout = time.Now, background.Ticker, 45
 	m.eng = inventory.New(m.s.db, time.Second)
 	WithInventory(m.eng)(m.s)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -62,7 +64,7 @@ func TestKindM11_ManagedRollout(t *testing.T) {
 		delNS(dyn)
 	})
 	m.revisionWith(strings.Replace(web3, "image: busybox", "image: registry.k8s.io/pause:3.9", 1), "managed_rollout")
-	m.revisionWith(strings.Replace(web3, "image: busybox", "image: registry.k8s.io/pause:3.9", 1), "managed_rollout") // rev 2 = same, used to re-deploy as admin
+	m.revisionWith(strings.Replace(web3, "image: busybox", "image: registry.k8s.io/pause:3.9", 1), "managed_rollout")
 	if d := m.deployRev(1, "managed_rollout"); d["status"] != "succeeded" {
 		t.Fatal(d)
 	}
@@ -78,7 +80,6 @@ func TestKindM11_ManagedRollout(t *testing.T) {
 	if code != 202 || d["status"] != "failed" || ro["result"] != "rolled_back" || m.stack()["state"] != "active" || time.Since(start) > 3*time.Minute {
 		t.Fatalf("%d %v %v", code, d, ro)
 	}
-	// rollback also failing: the next image update's second Apply (the rollback) is the hooked one
 	drv.n.Store(0)
 	drv.at.Store(2)
 	code, d = m.imageUpdate(m.op, "registry.k8s.io/pause:no-such-tag-2")

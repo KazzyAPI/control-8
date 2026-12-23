@@ -5,8 +5,12 @@ kind: ClusterRole
 metadata: {name: control8}
 rules:
   - apiGroups: [""]
-    resources: [services, configmaps, persistentvolumeclaims, serviceaccounts]
+    resources: [services, configmaps, serviceaccounts]
     verbs: [get, list, watch, create, patch, delete]
+  # No delete: Control 8 never removes data (D-37).
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, watch, create, patch]
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]
     verbs: [get, list, watch, create, patch, delete]

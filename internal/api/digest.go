@@ -1,56 +1,44 @@
 package api
 
 import (
-	"fmt"
+	"context"
+	"errors"
 
-	"github.com/KazzyAPI/control-8/internal/auth"
+	"github.com/KazzyAPI/control-8/internal/audit"
 	"github.com/KazzyAPI/control-8/internal/digest"
-	"github.com/KazzyAPI/control-8/internal/store"
 )
 
-// WithDigest wires the digest poller to this server: stack.updated on change, digest_poll.detected audits and
-// system-actor image updates (K8S-051). The caller starts p.Run.
+// WithDigest gives the digest poller what it does with a finding: publish it, record it, and off prod ask for the update (K8S-051). The
+// caller runs the poller.
 func WithDigest(p *digest.Poller) Option {
 	return func(s *server) {
-		p.Now = s.now
-		p.Changed = func(id string) {
-			if x, err := scanStack(s.db.QueryRow(stackSel+`WHERE st.id=?`, id)); err == nil {
-				s.publishStack(x)
-			}
+		p.Now, p.Changed, p.Request = s.now, s.republish, s.pollUpdate
+		p.Audit = func(ns, id string, d audit.Details) {
+			s.system(audit.Event{Namespace: ns, Action: "digest_poll.detected", TargetType: "stack", TargetID: id, Details: d})
 		}
-		p.Audit = func(ns, id string, d map[string]any) {
-			s.auditSystem(ns, "digest_poll.detected", "stack", id, "success", d)
-		}
-		p.Request = s.systemImageUpdate
 	}
 }
 
-// systemImageUpdate is the non-prod digest-poll update: the manual image-update flow with actor system (no grant needed off prod).
-func (s *server) systemImageUpdate(stackID, workload, container, image string) error {
-	x, err := scanStack(s.db.QueryRow(stackSel+`WHERE st.id=?`, stackID))
-	if err != nil || x.Tier == "prod" || x.Desired == nil || x.Frozen {
-		return fmt.Errorf("stack not eligible")
-	}
-	rv, e := s.createImageUpdate(x, workload, container, image, "system")
-	if e != nil {
-		s.auditSystem(x.NS, "image_update.request", "stack", x.ID, "failed", e.audit)
-		return fmt.Errorf("%s", e.code)
-	}
-	s.auditSystem(x.NS, "image_update.request", "revision", rv.id, "success", rv.details(x, workload, container, image))
-	s.publishRevision(x, rv.id)
-	status := "queued"
-	if rv.approval {
-		status = "pending_approval"
-	}
-	id, now := auth.NewID("dep"), store.Ts(s.now())
-	if _, err := s.db.Exec(`INSERT INTO deployment(id,stack_id,revision_id,action,trigger,status,requested_by,reason,created_at,updated_at)
-		VALUES(?,?,?,'apply','digest_poll',?,'system','digest poll',?,?)`, id, x.ID, rv.id, status, now, now); err != nil {
+// pollUpdate files an update that the digest poll found, as actor system. Prod only gets a report (D-46).
+func (s *server) pollUpdate(stackID, workload, container, image string) error {
+	const actor = "system"
+	x, err := s.stackByID(stackID)
+	if err != nil {
 		return err
 	}
-	s.auditSystem(x.NS, "deployment.request", "deployment", id, "success", map[string]any{"stack": x.Slug, "action": "apply", "status": status})
-	s.publishDep(id)
-	if status == "queued" {
-		s.dispatch(id)
+	if x.Tier == prod || x.Desired == nil || x.Frozen || x.GitHash != nil {
+		return errors.New("the stack takes no automatic updates")
 	}
-	return nil
+	v, d, err := s.imageRevision(context.Background(), x, imageChange{workload, container, image}, actor)
+	e := x.entry("image_update.request", d)
+	if err != nil {
+		e.Outcome, e.Details.Reason = audit.Failed, asRefusal(err).Code
+		s.system(e)
+		return err
+	}
+	e.TargetType, e.TargetID = "revision", v.ID
+	s.system(e)
+	s.publishRevision(x, v)
+	_, _, err = s.file(x, order{action: "apply", trigger: "digest_poll", revision: &v, reason: "digest poll", by: actor, approval: v.Policy.RequiresApproval}, s.system)
+	return err
 }

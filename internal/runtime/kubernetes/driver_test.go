@@ -63,14 +63,18 @@ func owned(apiVersion, kind, name string) *unstructured.Unstructured {
 
 func newDriver(t *testing.T, objs ...runtime.Object) (*Driver, *recorder, *dynfake.FakeDynamicClient) {
 	t.Helper()
-	listKinds := map[schema.GroupVersionResource]string{nsGVR: "NamespaceList"}
-	for k, v := range kinds {
-		gv, _ := schema.ParseGroupVersion(v.apiVersion)
-		listKinds[gv.WithResource(v.resource)] = k + "List"
-	}
-	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objs...)
+	dyn := fakeCluster(objs...)
 	rec := &recorder{}
 	return &Driver{dyn: dyn, ssa: rec}, rec, dyn
+}
+
+// fakeCluster serves every kind that Control 8 uses.
+func fakeCluster(objs ...runtime.Object) *dynfake.FakeDynamicClient {
+	lists := map[schema.GroupVersionResource]string{nsGVR: "NamespaceList", {Version: "v1", Resource: "pods"}: "PodList"}
+	for _, k := range kinds {
+		lists[k.gvr()] = k.name + "List"
+	}
+	return dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists, objs...)
 }
 
 func ns(name string) *unstructured.Unstructured {
@@ -139,6 +143,7 @@ func TestK8S041_PrecheckDryRunsInKindOrder(t *testing.T) {
 }
 
 // K8S-011: a missing namespace is created on apply (labelled), an existing one is untouched; precheck writes nothing.
+// In a new namespace the dry run comes before the real apply.
 func TestK8S011_NamespaceEnsured(t *testing.T) {
 	d, rec, dyn := newDriver(t)
 	p := plan(obj("v1", "ConfigMap", "cfg", nil).Object)
@@ -156,7 +161,7 @@ func TestK8S011_NamespaceEnsured(t *testing.T) {
 	if n.GetLabels()["app.kubernetes.io/managed-by"] != "control-8" || n.GetLabels()["control-8/namespace"] != "shop" {
 		t.Fatalf("labels %v", n.GetLabels())
 	}
-	if rec.calls[0].dry != true || rec.calls[len(rec.calls)-1].dry { // created ns => dry-run first, then the real apply
+	if rec.calls[0].dry != true || rec.calls[len(rec.calls)-1].dry {
 		t.Fatalf("calls %v", rec.calls)
 	}
 }
@@ -181,11 +186,12 @@ func TestK8S043_SSAConflictAndRBAC(t *testing.T) {
 }
 
 // D-37, K8S-000, D-31: prune deletes only this stack's labelled objects missing from the inventory, never PVCs.
+// One ConfigMap has no label and one belongs to another stack.
 func TestD37_PruneSelectionKeepsPVCAndOthers(t *testing.T) {
 	d, _, dyn := newDriver(t, ns("shop"),
 		owned("v1", "ConfigMap", "old"), owned("v1", "ConfigMap", "keep"), owned("v1", "PersistentVolumeClaim", "data"),
-		obj("v1", "ConfigMap", "foreign", nil),                                            // unlabelled
-		obj("v1", "ConfigMap", "other-stack", map[string]any{"control-8/stack": "stk_2"}), // another stack's
+		obj("v1", "ConfigMap", "foreign", nil),
+		obj("v1", "ConfigMap", "other-stack", map[string]any{"control-8/stack": "stk_2"}),
 		argoOwned(owned("apps/v1", "Deployment", "argo-dep")))
 	out, err := d.Prune(context.Background(), plan(obj("v1", "ConfigMap", "keep", nil).Object))
 	if err != nil {
@@ -266,6 +272,5 @@ func TestK8S043_ApplierNeverForces(t *testing.T) {
 var getOpts = metav1.GetOptions{}
 
 func kindGVR(kind string) schema.GroupVersionResource {
-	gvr, _ := gvrFor(kind, kinds[kind].apiVersion)
-	return gvr
+	return kinds[place(kind)].gvr()
 }

@@ -47,7 +47,7 @@ Tests: httptest matrix role × endpoint.
 
 Scope: AUTH-001..007, AUTH-021, AUTH-023; `approver_for` in `/me` from groups vs `namespace.approver_group`; token owner resolution by OIDC sub (AUTH-032); `/auth/*`; minimal `/login`, `/no-access`.
 Acceptance: mockoidc login creates user + session; groups map to roles; member of `shop-approvers` (approver group of `shop`) gets `approver_for: ["shop"]` in `/me`; a token whose `owner_sub` matches the logged-in user acts with that user's role; no bindings → `/no-access`; tampered `state` → 400.
-Tests: mockoidc in-process. **Manual test against Authentik** (owner's instance), recorded in `docs/ops/authentik.md` (provider setup, client secret into the Control 8 Secret, groups mapping, a product approver group) — only claim it passed if it was run.
+Tests: mockoidc in-process. **Manual test against Authentik** (owner's instance), recorded in `docs/ops/sign-in.md` (provider setup, client secret into the Control 8 Secret, groups mapping, a product approver group) — only claim it passed if it was run.
 
 ## M4 — Event bus and SSE
 

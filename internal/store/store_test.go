@@ -17,8 +17,8 @@ func TestOpenMigrateTwiceIsNoop(t *testing.T) {
 	}
 	var n int
 	db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&n)
-	if n != 9 {
-		t.Fatalf("schema_migrations rows = %d, want 9", n)
+	if n != 14 {
+		t.Fatalf("schema_migrations rows = %d, want 14", n)
 	}
 	if _, err := db.Exec(`SELECT name FROM target`); err != nil {
 		t.Fatal(err)
@@ -35,6 +35,7 @@ func TestOpenMigrateTwiceIsNoop(t *testing.T) {
 
 // PRD-002, PRD-003, PRD-010, GRT: migration 0009 on a pre-product database. Every asset lands in `unassigned`,
 // slug collisions are renamed and audited, grants and bindings survive, and a second run changes nothing.
+// A second run changes nothing.
 func TestMigrate0009_Products(t *testing.T) {
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "c.db")+"?_pragma=foreign_keys(ON)")
 	if err != nil {
@@ -86,12 +87,11 @@ func TestMigrate0009_Products(t *testing.T) {
 	if n := count(`SELECT count(*) FROM product WHERE slug='unassigned' AND builtin=1`); n != 1 {
 		t.Fatal("unassigned product missing")
 	}
-	// second run is a no-op
 	before := slugs()
 	if err := Migrate(db); err != nil {
 		t.Fatal(err)
 	}
-	if slugs() != before || count(`SELECT count(*) FROM audit_event WHERE action='asset.migrated_rename'`) != 1 || count(`SELECT count(*) FROM product`) != 1 || count(`SELECT count(*) FROM schema_migrations`) != 9 {
+	if slugs() != before || count(`SELECT count(*) FROM audit_event WHERE action='asset.migrated_rename'`) != 1 || count(`SELECT count(*) FROM product`) != 1 || count(`SELECT count(*) FROM schema_migrations`) != 14 {
 		t.Fatal("second Migrate changed the database")
 	}
 }

@@ -2,24 +2,44 @@ name: ci
 on:
   push: {branches: [main]}
   pull_request:
+  workflow_call:
+  schedule: [{cron: '17 5 * * 1'}]
+
+permissions: {contents: read}
 
 jobs:
   go:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: {go-version-file: go.mod}
       - run: make lint
-      - run: make test
+      - name: Go tests with the race detector
+        run: make test GOFLAGS=-race
+
+  # Known vulnerabilities in every package we use and in the Go toolchain. The weekly run finds the ones that are new in old versions.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: {node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: cd web && npm ci
+      - run: make audit
 
   k8s:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: {go-version-file: go.mod}
-      - uses: helm/kind-action@v1
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with: {cluster_name: c8-test}
       - run: |
           mkdir -p tmp
@@ -29,10 +49,11 @@ jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: {node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: {go-version-file: go.mod}
       - run: cd web && npm ci
       - name: Generated client must match openapi.yaml (UI-001)
@@ -49,8 +70,15 @@ jobs:
     runs-on: ubuntu-latest
     env: {C8_PW: ci-smoke-password}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
       - run: docker build -t control8:ci .
+      - name: The image for ARM nodes holds an ARM program (D-183)
+        run: |
+          set -eu
+          docker build --platform linux/arm64 -t control8:arm64 .
+          docker cp "$(docker create --platform linux/arm64 control8:arm64)":/control8 /tmp/control8-arm64
+          file /tmp/control8-arm64 | grep 'ARM aarch64'
       - name: Container is non-root, serves /healthz and the SPA
         run: |
           set -eu
@@ -63,7 +91,7 @@ jobs:
           curl -fsS localhost:8000/ | grep -i '<div id="root"'
           curl -fsSI localhost:8000/ | grep -i '^content-security-policy:'
           docker rm -f c8
-      - uses: helm/kind-action@v1
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with: {cluster_name: c8-image}
       - name: Install deploy/kubernetes with the image
         run: |
@@ -74,6 +102,8 @@ jobs:
           kubectl -n control8 create secret generic control8-secrets --from-literal=C8_BREAKGLASS_HASH="$HASH"
           sed 's#ghcr.io/kazzyapi/control-8:dev#control8:ci#' deploy/kubernetes/control8.yaml | kubectl apply -f -
           kubectl apply -f deploy/kubernetes/rbac.yaml
+          kubectl create namespace control8-logs
+          kubectl apply --dry-run=server -f deploy/kubernetes/scanner.yaml -f deploy/kubernetes/logs.yaml
           kubectl -n control8 rollout status deployment/control8 --timeout=180s
       - name: Smoke
         run: |

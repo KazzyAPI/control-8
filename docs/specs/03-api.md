@@ -9,12 +9,13 @@ Contract file: [openapi.yaml](openapi.yaml) (OpenAPI 3.1). Handlers and the file
 | API-001 | Base path `/api/v1`. JSON request/response, UTF-8. Request bodies max 1 MiB (413). Unknown JSON fields → 400. |
 | API-002 | Route/openapi parity test (see above). |
 | API-003 | Errors: `application/problem+json` `{type, title, status, detail, code}`; `code` is stable snake_case (e.g. `policy_violation`, `grant_required`, `grant_exists`, `approver_group_missing`, `ownership_conflict`, `argo_managed`, `deployment_in_progress`, `target_unreachable`, `image_update_not_allowed`, `rollout_frozen`, `forbidden`). |
-| API-004 | Auth: `Authorization: Bearer c8_...` **or** session cookie `c8_session`. Cookie requests with a non-GET method MUST send `X-CSRF-Token` matching the session (403 otherwise). |
+| API-004 | Auth: `Authorization: Bearer c8_...` **or** session cookie (AUTH-005). Cookie requests with a non-GET method MUST send `X-CSRF-Token` matching the session (403 otherwise). |
 | API-005 | Authorization failure: 404 if the caller cannot view the namespace (no existence leak), 403 if they can view but lack the role. Missing prod grant: 403 `grant_required` with `scope: {target, namespace}`. |
 | API-006 | Lists: `?limit=` (default 50, max 200) and opaque `?cursor=`; response `{items: [...], next_cursor: string|null}`. |
 | API-007 | Every response carries `X-Request-Id`; audit events store it. |
 | API-008 | Namespaced resources are addressed by slugs: `/namespaces/{ns}/stacks/{stack}`. Targets by name. Deployments and grants by id. |
 | API-009 | Every resource with a safety profile returns `safety_profile` top-level (never nested, never omitted; `null` only for `draft` stacks). Stacks and deployments also return top-level `runtime` and `environment_tier`. |
+| API-010 | `GET /deployments` lists the newest deployment of every stack the caller can see, and older ones that still wait for approval, newest first. Pages about many stacks read this once; they never ask per stack. A client reads every page of a list it shows in full. |
 
 ## Roles
 
@@ -29,6 +30,7 @@ Prod column: ✔ = needs an active grant on prod stacks (09).
 | GET | `/healthz` | Liveness (no auth) | none | |
 | GET | `/readyz` | DB ok; targets reported, not required (no auth) | none | |
 | GET | `/api/v1/events` | SSE stream of live events, filtered per viewer (10) | any | |
+| GET | `/api/v1/sign-in` | How people sign in here, for the sign-in page (AUTH-009) | none | |
 | GET | `/api/v1/me` | Principal, `csrf_token` (cookie sessions), roles per namespace, `approver_for` (namespaces whose approver group the user is in), active grants | any | |
 | GET | `/api/v1/targets` | List targets (read-only; defined in `C8_TARGETS`) | viewer (any ns) | |
 | GET | `/api/v1/targets/{target}` | One target | viewer (any ns) | |
@@ -52,14 +54,15 @@ Prod column: ✔ = needs an active grant on prod stacks (09).
 | POST | `/api/v1/deployments/{id}/cancel` | Cancel if `pending_approval`/`queued` | requester or admin | |
 | GET | `.../stacks/{stack}/services` | Observed workloads | viewer | |
 | GET | `/api/v1/inventory` | All visible stacks with services | any | |
+| GET | `/api/v1/deployments` | Newest deployment of each visible stack, and those waiting for approval (API-010) | any | |
 | POST | `/api/v1/access-grants` | Request grant | operator in ns | |
-| GET | `/api/v1/access-grants` | List (global_admin: all; approver-group members: their namespaces; others: own) | any | |
+| GET | `/api/v1/access-grants` | List (global_admin: all; approvers and product admins: those of their products; others: own) | any | |
 | GET | `/api/v1/access-grants/mine` | Caller's grants | any | |
-| GET | `/api/v1/access-grants/{id}` | One grant | requester / namespace approver-group member / global_admin | |
+| GET | `/api/v1/access-grants/{id}` | One grant | requester / approver / product admin / global_admin | |
 | POST | `/api/v1/access-grants/{id}/approve` | Elevated approval | namespace approver-group member ≠ requester | |
 | POST | `/api/v1/access-grants/{id}/deny` | Deny `{note}` | namespace approver-group member ≠ requester | |
 | POST | `/api/v1/access-grants/{id}/revoke` | Revoke / cancel `{reason}` | requester / namespace approver-group member / global_admin | |
-| GET, PUT | `/api/v1/policies/global` | Global policy rules | global_admin (GET: any) | |
+| GET, PUT | `/api/v1/policies/global` | Global policy rules | global_admin (GET: any role anywhere) | |
 | GET, PUT | `/api/v1/namespaces/{ns}/policy` | Namespace policy rules | viewer / admin | |
 | GET | `/api/v1/namespaces/{ns}/policy/effective` | Merged effective rules | viewer | |
 | GET, POST | `/api/v1/role-bindings` | Group → role mappings | global_admin | |
@@ -157,14 +160,15 @@ Unbuilt routes carry `x-milestone: <M>` in openapi and are skipped by the API-00
 | GET, POST | `/api/v1/products/{product}/applications` | List / create application | viewer / operator | | M17 |
 | GET, PATCH, DELETE | `/api/v1/products/{product}/applications/{app}` | Read / update (reassign: global_admin) / delete | viewer / operator / admin | | M17 |
 | POST | `/api/v1/products/{product}/applications/{app}/stacks` | Place the app in an environment (creates a draft stack) | operator (product) + `allowed_products` | | M17 |
-| GET, POST | `/api/v1/products/{product}/environments` | List / create environment | viewer / admin | | M17 |
+| GET, PUT | `/api/v1/products/{product}/applications/{app}/environments/{env}/release` | Version of an app from Git: read / release (GIT-021) | operator, or a GitHub Actions ID token listed in `pipelines` | | 14 |
+| GET, POST | `/api/v1/products/{product}/environments` | List / create environment | viewer / admin; operator for non-prod in its own namespace (PRD-048) | | M17 |
 | GET, PATCH, DELETE | `/api/v1/products/{product}/environments/{env}` | Read / update (PRD-046) / delete (409 if stacks) | viewer / admin / admin | | M17 |
 | GET | `/api/v1/products/{product}/overview` | Applications × environments matrix (PRD-030) | viewer (product) | | M17 |
 | GET | `/api/v1/products/{product}/members` | Members (direct + via group) | viewer (product) | | M17c |
 | PUT, DELETE | `/api/v1/products/{product}/members/{user}` | Set role / remove direct member | owner / product admin | | M17c |
 | GET, POST | `/api/v1/products/{product}/owners` | List / add owner | viewer / owner, global_admin | | M17c |
 | DELETE | `/api/v1/products/{product}/owners/{user}` | Remove owner (409 `last_owner`) | owner, global_admin | | M17c |
-| GET, POST | `/api/v1/products/{product}/access-requests` | List (approvers) / request membership (non-members) | approver set / any | | M17c |
+| GET, POST | `/api/v1/products/{product}/access-requests` | List (approvers) / ask for a higher role (members) | approver set / viewer | | M17c |
 | GET | `/api/v1/access-requests/mine` | Caller's membership requests | any | | M17c |
 | POST | `/api/v1/access-requests/{id}/approve` | `{granted_role?, note?}` | approver set ≠ requester (fallback: global_admin) | | M17c |
 | POST | `/api/v1/access-requests/{id}/deny` | `{note}` | same | | M17c |
@@ -192,6 +196,6 @@ Unbuilt routes carry `x-milestone: <M>` in openapi and are skipped by the API-00
 | POST | `/api/v1/discovery/adoptions/{id}/execute` | Start adopt deployment | operator (product) | ✔ | M21 |
 | POST | `/api/v1/namespaces/{ns}/stacks/{stack}/release` | Stop managing, keep objects | operator | ✔ | M21 |
 
-Changed shapes (M17e): `DeploymentCreate` adds `plan`; `Deployment` adds `plan`, `steps`, `steps_summary`; `RevisionCreate` adds `base_revision`, `copy_from`; revision/plan/step payloads are redacted (RED-*). Changed shapes (M17c): `Principal` adds `memberships`, `owner_of`, `pending_requests`, `approval_queue_count`; `Product` adds `member`, `my_role`, `owners` (directory entries carry only directory fields, MEM-002); `ProductCreate.approver_group` optional; `RoleBinding(Create)` adds `user` (direct membership); `AccessGrant` adds `fallback_required`; list endpoints accept `?product=` (CTX-004). Changed shapes (M17): `Stack`, `Deployment` add `product`, `application`, `environment` (nullable); `AccessGrantCreate` adds `product` (default `unassigned`); `AccessGrant` adds `product`, `environment`, `approver_group`; `RoleBinding(Create)` adds `product`; `Principal` adds `approver_for_products`; `PolicyRules` adds `allowed_products`; `Asset` adds `product`, `external_ref`, extended `managed_by`; `POST /namespaces/{ns}/stacks` accepts `product` (400 `asset_ambiguous` without it when ambiguous) and is limited to `unassigned` apps for new stacks (PRD-044). M19: `Target` adds `discovery`. M21: `Deployment.action` adds `adopt`, `release`; `Revision.origin` adds `adoption`.
+Since AUTH-014 `Principal` has `break_glass_until`. Changed shapes (M17e): `DeploymentCreate` adds `plan`; `Deployment` adds `plan`, `steps`, `steps_summary`; `RevisionCreate` adds `base_revision`, `copy_from`; revision/plan/step payloads are redacted (RED-*). Changed shapes (M17c): `Principal` adds `memberships`, `owner_of`, `pending_requests`, `approval_queue_count`; `Product` adds `member`, `my_role`, `owners`; `ProductCreate.approver_group` optional; `RoleBinding(Create)` adds `user` (direct membership); `AccessGrant` adds `fallback_required`; list endpoints accept `?product=` (CTX-004). Changed shapes (M17): `Stack`, `Deployment` add `product`, `application`, `environment` (nullable); `AccessGrantCreate` adds `product` (default `unassigned`); `AccessGrant` adds `product`, `environment`, `approver_group`; `RoleBinding(Create)` adds `product`; `Principal` adds `approver_for_products`; `PolicyRules` adds `allowed_products`; `Asset` adds `product`, `external_ref`, extended `managed_by`; `POST /namespaces/{ns}/stacks` accepts `product` (400 `asset_ambiguous` without it when ambiguous) and is limited to `unassigned` apps for new stacks (PRD-044). M19: `Target` adds `discovery`. M21: `Deployment.action` adds `adopt`, `release`; `Revision.origin` adds `adoption`.
 
 New problem codes (M17e): `plan_stale`, `hidden_value_unresolved`, 429 on dry-run rate limit. `grant_required` bodies gain `approvers`, `pending_grant`, `request_url` and are returned **before** anything is created (GRT-030). New problem codes (M17c): `not_a_member`, `last_owner`, `request_exists`, `fallback_required`. Earlier: `approver_group_missing` (now per product), `product_not_allowed_in_namespace`, `asset_ambiguous`, `plan_stale`, `undo_conflict`, `not_adoptable`, `tool_managed`, `secret_not_adoptable`, `spec_change_detected`, `namespace_mapping_mismatch`, `discovery_unavailable`.

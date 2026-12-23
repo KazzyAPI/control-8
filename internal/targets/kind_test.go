@@ -13,8 +13,8 @@ func TestK8S003_KindReachable(t *testing.T) {
 	if path == "" {
 		t.Skip("KUBECONFIG not set (run scripts/kind-up.sh)")
 	}
-	c := NewChecker([]Spec{{ID: "tgt_k", Name: "kind", Kind: "kubernetes", Tier: "non-prod", KubeAuth: "kubeconfig", KubeconfigPath: path}},
-		BuildClient(os.Getenv, os.ReadFile))
+	c := NewChecker([]Spec{{ID: "tgt_k", Name: "kind", Kind: "kubernetes", Tier: "non-prod", KubeRef: KubeRef{KubeAuth: "kubeconfig", KubeconfigPath: path}}},
+		Source{Getenv: os.Getenv, ReadFile: os.ReadFile}.Discovery)
 	var evs []Target
 	c.Publish = func(t Target) { evs = append(evs, t) }
 	c.Check("kind")

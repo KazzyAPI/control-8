@@ -93,7 +93,9 @@ func mkNS(e *env, admin map[string]string, slug string) {
 	e.do("POST", "/api/v1/namespaces", `{"slug":"`+slug+`","display_name":"X","environment_tier":"non-prod"}`, admin)
 }
 
-func TestEVT_AuditCreatedPerViewerFilter(t *testing.T) { // EVT-010, EVT-012, AUTH-040, AUTH-041, AUTH-043, R-8
+// EVT-010, EVT-012, AUTH-040, AUTH-041, AUTH-043, R-8: the viewer of a namespace sees its audit entries. Those of other namespaces do not
+// reach them, nor do entries without a namespace, which are for global admins. The filters for namespace and type narrow it further.
+func TestEVT_AuditCreatedPerViewerFilter(t *testing.T) {
 	e, ts, admin := setup(t)
 	va := e.user("va", `["va"]`)
 	vc := open(t, ts, va, "")
@@ -104,11 +106,10 @@ func TestEVT_AuditCreatedPerViewerFilter(t *testing.T) { // EVT-010, EVT-012, AU
 	if r, _ := http.Get(ts.URL + "/api/v1/events"); r.StatusCode != 401 {
 		t.Fatalf("anonymous = %d", r.StatusCode)
 	}
-	mkNS(e, admin, "b") // audit for b: viewer of a must not see it
-	// global audit (csrf denial has no namespace): global_admin only
+	mkNS(e, admin, "b")
 	bad := map[string]string{"Cookie": admin["Cookie"], "X-CSRF-Token": "bad"}
 	e.do("POST", "/api/v1/namespaces", `{}`, bad)
-	mkNS(e, admin, "a") // audit for a: viewer receives it
+	mkNS(e, admin, "a")
 	vm := vc.expect(t, "audit.created", `"namespace":"a"`)
 	if !strings.Contains(vm.data, `"action":"namespace.create"`) || vm.id == "" {
 		t.Fatalf("viewer event %+v", vm)
@@ -116,25 +117,25 @@ func TestEVT_AuditCreatedPerViewerFilter(t *testing.T) { // EVT-010, EVT-012, AU
 	for _, want := range []string{`"namespace":"b"`, `"action":"csrf.check"`, `"namespace":"a"`} {
 		ac.expect(t, "audit.created", want)
 	}
-	// namespace/types query filters
 	fc := open(t, ts, admin, "?namespace=a&types=audit.created")
 	mkNS(e, admin, "c")
-	mkNS(e, admin, "a") // duplicate: still an audited denial/failure in a
+	mkNS(e, admin, "a")
 	fc.expect(t, "audit.created", `"namespace":"a"`)
 }
 
-func TestEVT011_ResumeAndReset(t *testing.T) { // EVT-011, EVT-002
+// EVT-011, EVT-002: events missed while away are sent again. An id that is too old, from the future or not a number gives one reset and
+// then live events.
+func TestEVT011_ResumeAndReset(t *testing.T) {
 	e, ts, admin := setup(t)
 	first := open(t, ts, admin, "")
 	mkNS(e, admin, "a")
 	m := first.expect(t, "audit.created", `"namespace":"a"`)
 	first.cancel()
-	mkNS(e, admin, "b") // missed while disconnected
+	mkNS(e, admin, "b")
 	mkNS(e, admin, "c")
 	r := open(t, ts, map[string]string{"Cookie": admin["Cookie"], "Last-Event-ID": m.id}, "")
 	r.expect(t, "audit.created", `"namespace":"b"`)
 	r.expect(t, "audit.created", `"namespace":"c"`)
-	// too old / future / garbage IDs -> one reset, then live events
 	for _, q := range []string{"?last_event_id=5", "?last_event_id=99999999999999999999", "?last_event_id=junk"} {
 		g := open(t, ts, admin, q)
 		g.expect(t, "reset", "resume_unavailable")
@@ -143,16 +144,17 @@ func TestEVT011_ResumeAndReset(t *testing.T) { // EVT-011, EVT-002
 	}
 }
 
-func TestEVT012_014_HeartbeatAndSessionEnded(t *testing.T) { // EVT-012, EVT-014, AUTH-042
+// EVT-012, EVT-014, AUTH-042: the stream beats, and it ends with the session.
+func TestEVT012_014_HeartbeatAndSessionEnded(t *testing.T) {
 	e, ts, admin := setup(t)
 	beat := make(chan time.Time)
 	e.s.tick = func(time.Duration) (<-chan time.Time, func()) { return beat, func() {} }
 	va := e.user("va", `["va"]`)
 	c := open(t, ts, va, "")
-	time.Sleep(50 * time.Millisecond) // let the handler reach its select
+	time.Sleep(50 * time.Millisecond)
 	beat <- time.Now()
 	c.expect(t, "ping", "")
-	e.s.db.Exec(`DELETE FROM session`) // logout/expiry
+	e.s.db.Exec(`DELETE FROM session`)
 	beat <- time.Now()
 	c.expect(t, "session.ended", "unauthenticated")
 	if _, ok := c.next(t); ok {
@@ -161,7 +163,8 @@ func TestEVT012_014_HeartbeatAndSessionEnded(t *testing.T) { // EVT-012, EVT-014
 	_ = admin
 }
 
-func TestEVT013_StreamLimit(t *testing.T) { // EVT-013
+// EVT-013: there is a limit per person and one for everybody.
+func TestEVT013_StreamLimit(t *testing.T) {
 	e, ts, admin := setup(t)
 	for i := 0; i < 5; i++ {
 		if c := open(t, ts, admin, ""); c.status != 200 {
@@ -171,17 +174,18 @@ func TestEVT013_StreamLimit(t *testing.T) { // EVT-013
 	if c := open(t, ts, admin, ""); c.status != 429 {
 		t.Fatalf("6th stream = %d", c.status)
 	}
-	other := e.user("va", `["va"]`) // another principal is unaffected
+	other := e.user("va", `["va"]`)
 	if c := open(t, ts, other, ""); c.status != 200 {
 		t.Fatalf("other principal = %d", c.status)
 	}
-	e.s.cfg.EventsMaxConns = 6 // total cap: 6 open already
+	e.s.cfg.EventsMaxConns = 6
 	if c := open(t, ts, e.user("x", `[]`), ""); c.status != 429 {
 		t.Fatalf("over total cap = %d", c.status)
 	}
 }
 
-func TestEVT001_SlowConsumerDisconnected(t *testing.T) { // EVT-001 through the handler
+// EVT-001, through the handler: the stream ends once the bus drops a client that does not read.
+func TestEVT001_SlowConsumerDisconnected(t *testing.T) {
 	e, ts, admin := setup(t)
 	c := open(t, ts, admin, "")
 	time.Sleep(50 * time.Millisecond)
@@ -198,7 +202,7 @@ func TestEVT001_SlowConsumerDisconnected(t *testing.T) { // EVT-001 through the 
 		t.Fatal("publishers blocked")
 	}
 	n := 0
-	for range c.ch { // the stream ends once the bus drops the subscriber
+	for range c.ch {
 		if n++; n > 1000 {
 			break
 		}
@@ -214,13 +218,14 @@ func TestAUTH041_FilterMatrix(t *testing.T) {
 	e.s.db.Exec(`INSERT INTO namespace(id,slug,display_name,environment_tier,approver_group,created_at,updated_at) VALUES('ns_b','b','B','prod','b-appr','x','x')`)
 	e.s.db.Exec(`INSERT INTO role_binding(id,idp_group,namespace_id,role) VALUES('r1','va','a','viewer'),('r2','ga',NULL,'global_admin')`)
 	p := func(id string, g ...string) *auth.Principal {
-		return &auth.Principal{ID: id, Groups: g, AuthMethod: "oidc"}
+		return &auth.Principal{ID: id, UserID: id, Groups: g, AuthMethod: "oidc"}
 	}
 	viewer, other, admin, appr := p("u1", "va"), p("u2"), p("u3", "ga"), p("u4", "b-appr")
 	cases := []struct {
 		name string
 		ev   events.Event
-		want [4]bool // viewer-of-a, nobody, global_admin, b approver
+		// want is for the viewer of a, nobody, a global admin and an approver of b.
+		want [4]bool
 	}{
 		{"stack a", events.Event{Type: "stack.updated", Namespace: "a"}, [4]bool{true, false, true, false}},
 		{"deployment b", events.Event{Type: "deployment.updated", Namespace: "b"}, [4]bool{false, false, true, false}},

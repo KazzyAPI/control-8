@@ -8,7 +8,8 @@ import (
 
 var t0 = time.Unix(1732183200, 0)
 
-func TestEVT002_MonotonicOrder(t *testing.T) { // EVT-002
+// EVT-002: ids only go up.
+func TestEVT002_MonotonicOrder(t *testing.T) {
 	b := New(10, t0)
 	s, _, _ := b.Subscribe(nil)
 	for i := 0; i < 3; i++ {
@@ -27,9 +28,10 @@ func TestEVT002_MonotonicOrder(t *testing.T) { // EVT-002
 	}
 }
 
-func TestEVT003_ReplayAndReset(t *testing.T) { // EVT-003, EVT-011
+// EVT-003, EVT-011: the bus keeps the last events, here three.
+func TestEVT003_ReplayAndReset(t *testing.T) {
 	b := New(3, t0)
-	for i := 0; i < 5; i++ { // ring keeps the last 3
+	for i := 0; i < 5; i++ {
 		b.Publish(Event{Type: "x"})
 	}
 	first := b.base
@@ -51,7 +53,8 @@ func TestEVT003_ReplayAndReset(t *testing.T) { // EVT-003, EVT-011
 	}
 }
 
-func TestEVT001_SlowConsumerDroppedNonBlocking(t *testing.T) { // EVT-001
+// EVT-001: a subscriber who does not read is dropped once 256 events wait, and publishing never waits.
+func TestEVT001_SlowConsumerDroppedNonBlocking(t *testing.T) {
 	b := New(10, t0)
 	slow, _, _ := b.Subscribe(nil)
 	fast, _, _ := b.Subscribe(nil)
@@ -72,7 +75,7 @@ func TestEVT001_SlowConsumerDroppedNonBlocking(t *testing.T) { // EVT-001
 		t.Fatal("publisher blocked")
 	}
 	n := 0
-	for range slow.C { // closed by the bus after 256 buffered
+	for range slow.C {
 		n++
 	}
 	if n != 256 {

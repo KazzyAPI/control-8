@@ -32,7 +32,7 @@ data: {"type":"deployment.updated","at":"2026-11-21T10:00:00Z","namespace":"shop
 | EVT-010 | Auth: session cookie (browsers; GET, so no CSRF) or `Authorization: Bearer c8_...`. Unauthenticated → 401 before the stream starts. |
 | EVT-011 | `Last-Event-ID` header (or `?last_event_id=` for clients that cannot set headers) resumes: buffered events with a greater ID that the viewer may see are sent first. If the ID is older than the buffer or from a future/unknown epoch, the server sends one `reset` event; the client refetches everything it shows. |
 | EVT-012 | Heartbeat: a `: ping` comment every `C8_EVENTS_HEARTBEAT` (default 15 s). Response headers `Cache-Control: no-store`, `X-Accel-Buffering: no`; each event is flushed. |
-| EVT-013 | Limits: 5 concurrent streams per principal, `C8_EVENTS_MAX_CONNS` total (default 500); excess → 429. |
+| EVT-013 | Limits: 5 concurrent streams per principal (a browser without HTTP/2 allows six connections to one address, and hidden tabs hold no stream, UI-020), `C8_EVENTS_MAX_CONNS` total (default 500); excess → 429. |
 | EVT-014 | On every heartbeat the server re-checks the principal (session expired/logged out, token removed/expired) and closes the stream with a final `session.ended` event if it is no longer valid. |
 | EVT-015 | Graceful shutdown closes all streams (clients reconnect to the new process; IDs from the old epoch → `reset`). |
 

@@ -1,0 +1,133 @@
+# Optional (D-172): sends the logs of every app that Control 8 deployed to your log provider, with product, app and environment
+# on each line. Control 8 itself never reads or stores logs.
+#
+#   1. Create the Secret, with the provider and its settings (docs/ops/logs.md lists them per provider), for example:
+#        kubectl create namespace control8-logs
+#        kubectl -n control8-logs create secret generic control8-logs --from-literal=PROVIDER=loki --from-literal=HOST=loki.monitoring --from-literal=PORT=3100 --from-literal=TLS=off
+#   2. kubectl apply -f logs.yaml
+apiVersion: v1
+kind: Namespace
+metadata: {name: control8-logs}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: control8-logs, namespace: control8-logs}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: control8-logs}
+rules:
+  - {apiGroups: [""], resources: [pods, namespaces], verbs: [get, list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: control8-logs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: control8-logs}
+subjects:
+  - {kind: ServiceAccount, name: control8-logs, namespace: control8-logs}
+---
+# Nobody calls the collector. The node's own health checks are not subject to network policies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: control8-logs, namespace: control8-logs}
+spec: {podSelector: {}, policyTypes: [Ingress]}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: control8-logs, namespace: control8-logs}
+data:
+  common.yaml: |
+    service: {flush: 5, log_level: warn, http_server: on, http_listen: 0.0.0.0, http_port: 2020, storage.path: /state/buffer}
+    pipeline:
+      inputs:
+        - name: tail
+          tag: kube.*
+          path: /var/log/containers/*.log
+          exclude_path: /var/log/containers/*_kube-system_*.log,/var/log/containers/*_control8-logs_*.log
+          multiline.parser: docker, cri
+          db: /state/tail.db
+          mem_buf_limit: 20MB
+          skip_long_lines: on
+          storage.type: filesystem
+      filters:
+        - {name: kubernetes, match: kube.*, merge_log: off, labels: on, annotations: off}
+        - {name: lua, match: kube.*, script: /config/names.lua, call: names}
+  names.lua: |
+    -- Keeps only pods that Control 8 deployed, and puts their names on the line.
+    function names(tag, ts, r)
+      local k = r["kubernetes"]
+      local l = k and k["labels"]
+      if not l or l["control-8/managed"] ~= "true" then return -1, 0, 0 end
+      return 2, ts, {log = r["log"], stream = r["stream"], product = l["control-8/product"], app = l["control-8/app"], environment = l["control-8/environment"],
+        namespace = k["namespace_name"], pod = k["pod_name"], container = k["container_name"], node = k["host"]}
+    end
+  datadog.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: datadog, match: kube.*, host: "${HOST}", tls: on, apikey: "${API_KEY}", dd_source: kubernetes, dd_message_key: log, compress: gzip, retry_limit: 20}
+  loki.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: loki, match: kube.*, host: "${HOST}", port: "${PORT}", tls: "${TLS}", http_user: "${USER}", http_passwd: "${PASSWORD}", labels: job=control8, label_keys: "$product,$app,$environment", line_format: json, retry_limit: 20}
+  elasticsearch.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: es, match: kube.*, host: "${HOST}", port: "${PORT}", tls: "${TLS}", http_user: "${USER}", http_passwd: "${PASSWORD}", logstash_format: on, logstash_prefix: control8, suppress_type_name: on, retry_limit: 20}
+  opensearch.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: opensearch, match: kube.*, host: "${HOST}", port: "${PORT}", tls: "${TLS}", http_user: "${USER}", http_passwd: "${PASSWORD}", logstash_format: on, logstash_prefix: control8, suppress_type_name: on, retry_limit: 20}
+  splunk.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: splunk, match: kube.*, host: "${HOST}", port: "${PORT}", tls: "${TLS}", splunk_token: "${API_KEY}", retry_limit: 20}
+  cloudwatch.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: cloudwatch_logs, match: kube.*, region: "${REGION}", log_group_name: "${GROUP}", log_stream_prefix: control8-, auto_create_group: on, retry_limit: 20}
+  otlp.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: opentelemetry, match: kube.*, host: "${HOST}", port: "${PORT}", tls: "${TLS}", logs_uri: /v1/logs, logs_body_key: $log, logs_body_key_attributes: true, header: "Authorization ${AUTHORIZATION}", retry_limit: 20}
+  http.yaml: |
+    includes: [/config/common.yaml]
+    pipeline:
+      outputs:
+        - {name: http, match: kube.*, host: "${HOST}", port: "${PORT}", tls: "${TLS}", uri: "${URI}", format: json, header: "Authorization ${AUTHORIZATION}", retry_limit: 20}
+---
+# One collector per node, tainted ones included. It is root only to read the log files of the node: it has no capabilities and writes to
+# nothing but /state, where it keeps its position over restarts.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: control8-logs, namespace: control8-logs, labels: {app: control8-logs}}
+spec:
+  selector: {matchLabels: {app: control8-logs}}
+  template:
+    metadata: {labels: {app: control8-logs}}
+    spec:
+      serviceAccountName: control8-logs
+      tolerations: [{operator: Exists}]
+      containers:
+        - name: fluent-bit
+          image: fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa
+          args: [-c, /config/$(PROVIDER).yaml]
+          envFrom: [{secretRef: {name: control8-logs}}]
+          readinessProbe: {httpGet: {path: /, port: 2020}, periodSeconds: 10}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          securityContext:
+            {runAsUser: 0, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: logs, mountPath: /var/log, readOnly: true}
+            - {name: state, mountPath: /state}
+      volumes:
+        - {name: config, configMap: {name: control8-logs}}
+        - {name: logs, hostPath: {path: /var/log}}
+        - {name: state, hostPath: {path: /var/lib/control8-logs, type: DirectoryOrCreate}}

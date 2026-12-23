@@ -3,12 +3,14 @@ package api
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/KazzyAPI/control-8/internal/auth"
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
+	"github.com/KazzyAPI/control-8/internal/store"
 )
 
 func jm(w *httptest.ResponseRecorder) map[string]any {
@@ -48,6 +50,8 @@ func (p *prd) bind(id, group, ns, prodSlug, role string) {
 // newPRD: products shop (group shop-apr) and other (oth-apr); namespaces a, b, c (non-prod), d (unrelated), p (prod,
 // namespace group p-ns-apr); shop environments dev@a, qa@c (non-prod), staging@b (prod tier on a non-prod
 // namespace), prod@p; other prod@p; apps shop/api, other/worker, legacy unassigned/web (stack in p).
+// The operator of shop places its app in four environments without a binding on any namespace (PRD-044, PRD-012). Every app counts as
+// approved for production.
 func newPRD(t *testing.T) *prd {
 	e := newEnv(t)
 	admin, _ := e.login()
@@ -83,7 +87,6 @@ func newPRD(t *testing.T) *prd {
 	p.sop, p.sopa, p.sadm = e.user("sop", `["sop"]`), e.user("sopa", `["sop","shop-apr"]`), e.user("sadm", `["sadm"]`)
 	p.sapr, p.oapr, p.pnsapr, p.bnsapr = e.user("sapr", `["shop-apr"]`), e.user("oapr", `["oth-apr"]`), e.user("pnsapr", `["p-ns-apr"]`), e.user("bnsapr", `["b-ns-apr"]`)
 	p.pop, p.both, p.none = e.user("pop", `["pop"]`), e.user("both", `["sop","oop"]`), e.user("none", `[]`)
-	// a product operator places apps in four environments without any namespace binding (PRD-044, PRD-012)
 	for _, env := range []string{"dev", "qa", "staging", "prod"} {
 		p.must(201, "POST", "/api/v1/products/shop/applications/api/stacks", `{"environment":"`+env+`"}`, p.sop)
 	}
@@ -99,10 +102,14 @@ func newPRD(t *testing.T) *prd {
 		b, _ := json.Marshal(map[string]any{"safety_profile": "as_is", "manifests": cm})
 		p.must(201, "POST", "/api/v1/namespaces/"+s[0]+"/stacks/"+s[1]+"/revisions", string(b), who)
 	}
+	e.s.db.Exec(`UPDATE asset SET prod_promoted=1`)
 	return p
 }
 
 // AUTH-024, PRD-010, PRD-011, PRD-014: binding kind x resource kind x role, highest wins, no cross-grants.
+// On the stack of a product a namespace role gives viewer at most (MEM-003), and on the product itself nothing (MEM-002, D-166). A
+// namespace itself needs a role on it. The operator of a product deploys to non-prod without a grant or a namespace role, but not where a
+// namespace refuses the product (PRD-012, POL-R15); that shuts out unassigned apps too.
 func TestAUTH024_PRD011_PrecedenceMatrix(t *testing.T) {
 	p := newPRD(t)
 	p.bind("m_pv", "pv", "", "shop", "viewer")
@@ -128,16 +135,17 @@ func TestAUTH024_PRD011_PrecedenceMatrix(t *testing.T) {
 	}
 	cases := []struct {
 		name, method, path, body string
-		want                     []int // in `who` order
+		// want is in the order of who.
+		want []int
 	}{
 		{"stack read", "GET", "/api/v1/namespaces/a/stacks/api", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 404, 404}},
-		{"stack write", "POST", "/api/v1/namespaces/a/stacks/api/revisions", `{}`, []int{403, 400, 400, 403, 400, 400, 403, 400, 400, 404, 404}},
+		{"stack write", "POST", "/api/v1/namespaces/a/stacks/api/revisions", `{}`, []int{403, 400, 400, 403, 403, 403, 403, 400, 400, 404, 404}},
 		{"namespace read", "GET", "/api/v1/namespaces/a", "", []int{404, 404, 404, 200, 200, 200, 200, 200, 200, 404, 404}},
 		{"namespace write", "PATCH", "/api/v1/namespaces/a", `{"display_name":"A2"}`, []int{404, 404, 404, 403, 403, 200, 403, 403, 200, 404, 404}},
-		{"product read", "GET", "/api/v1/products/shop", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 404, 404}},
-		{"product write", "PATCH", "/api/v1/products/shop", `{"description":"d"}`, []int{403, 403, 200, 403, 403, 403, 403, 403, 200, 404, 404}},
-		{"application read", "GET", "/api/v1/products/shop/applications/api", "", []int{200, 200, 200, 200, 200, 200, 200, 200, 200, 404, 404}},
-		{"application write", "PATCH", "/api/v1/products/shop/applications/api", `{"owner":"me"}`, []int{403, 200, 200, 403, 403, 403, 403, 200, 200, 404, 404}},
+		{"product read", "GET", "/api/v1/products/shop", "", []int{200, 200, 200, 404, 404, 404, 200, 200, 200, 404, 404}},
+		{"product write", "PATCH", "/api/v1/products/shop", `{"description":"d"}`, []int{403, 403, 200, 404, 404, 404, 403, 403, 200, 404, 404}},
+		{"application read", "GET", "/api/v1/products/shop/applications/api", "", []int{200, 200, 200, 404, 404, 404, 200, 200, 200, 404, 404}},
+		{"application write", "PATCH", "/api/v1/products/shop/applications/api", `{"owner":"me"}`, []int{403, 200, 200, 404, 404, 404, 403, 200, 200, 404, 404}},
 	}
 	for _, c := range cases {
 		for i, g := range who {
@@ -160,27 +168,25 @@ func TestAUTH024_PRD011_PrecedenceMatrix(t *testing.T) {
 	if strings.Join(got, ",") != "a,b,c,p" {
 		t.Fatalf("namespaces listed for a product operator: %v", got)
 	}
-	if w := p.do("GET", "/api/v1/namespaces/p", "", p.sop); w.Code != 404 { // a namespace resource needs a namespace or global role
+	if w := p.do("GET", "/api/v1/namespaces/p", "", p.sop); w.Code != 404 {
 		t.Fatalf("product operator reads namespace = %d", w.Code)
 	}
 	json.Unmarshal(p.do("GET", "/api/v1/inventory", "", p.sop).Body.Bytes(), &l)
 	if len(l.Items) != 4 {
 		t.Fatalf("inventory for a product operator = %d stacks", len(l.Items))
 	}
-	// the product operator deploys in two namespaces with no namespace binding (non-prod: no grant needed)
 	for _, ns := range []string{"a", "c"} {
 		w := p.do("POST", "/api/v1/namespaces/"+ns+"/stacks/api/deployments", `{"revision":1,"confirm_safety_profile":"as_is","confirm_environment_tier":"non-prod","reason":"go"}`, p.sop)
 		if w.Code != 202 {
 			t.Fatalf("deploy in %s = %d %s", ns, w.Code, w.Body)
 		}
 	}
-	// ...but not where a namespace refuses the product (PRD-012, POL-R15)
 	p.must(201, "POST", "/api/v1/products/shop/applications", `{"slug":"api2","name":"API2"}`, p.sop)
 	p.must(200, "PUT", "/api/v1/namespaces/c/policy", `{"allowed_products":["other"]}`, p.admin)
 	if w := p.do("POST", "/api/v1/products/shop/applications/api2/stacks", `{"environment":"qa"}`, p.sop); w.Code != 403 || !strings.Contains(w.Body.String(), "product_not_allowed_in_namespace") {
 		t.Fatalf("placement into a namespace that excludes the product = %d %s", w.Code, w.Body)
 	}
-	if w := p.do("POST", "/api/v1/namespaces/c/stacks", `{"slug":"w2","asset":"web","target":"home"}`, p.admin); w.Code != 403 { // unassigned is excluded too
+	if w := p.do("POST", "/api/v1/namespaces/c/stacks", `{"slug":"w2","asset":"web","target":"home"}`, p.admin); w.Code != 403 {
 		t.Fatalf("legacy create into restricted namespace = %d", w.Code)
 	}
 	p.m7 = nil
@@ -191,22 +197,26 @@ func TestAUTH024_PRD011_PrecedenceMatrix(t *testing.T) {
 }
 
 // PRD-044: new stacks of a product go through an environment; legacy create is for `unassigned` only.
+// An app has one place in each environment.
 func TestPRD044_LegacyStackCreate(t *testing.T) {
 	p := newPRD(t)
-	p.must(400, "POST", "/api/v1/namespaces/a/stacks", `{"slug":"x","asset":"api","target":"home","product":"shop"}`, p.admin) // environment_required
+	p.must(400, "POST", "/api/v1/namespaces/a/stacks", `{"slug":"x","asset":"api","target":"home","product":"shop"}`, p.admin)
 	p.must(201, "POST", "/api/v1/products/other/applications", `{"slug":"api","name":"API"}`, p.admin)
 	if w := p.do("POST", "/api/v1/namespaces/a/stacks", `{"slug":"x","asset":"api","target":"home"}`, p.admin); w.Code != 400 || !strings.Contains(w.Body.String(), "asset_ambiguous") {
 		t.Fatalf("ambiguous slug = %d %s", w.Code, w.Body)
 	}
-	p.must(409, "POST", "/api/v1/products/shop/applications/api/stacks", `{"environment":"dev"}`, p.sop) // already placed there
+	p.must(409, "POST", "/api/v1/products/shop/applications/api/stacks", `{"environment":"dev"}`, p.sop)
 	p.must(400, "POST", "/api/v1/products/shop/applications/api/stacks", `{"environment":"nope"}`, p.sop)
 }
 
 // PRD-020, PRD-021, GRT-020, GRT-027: approver resolution table, no self-approval, one product's group cannot
 // approve another's, unassigned falls back to the namespace group, a product always has a group.
+// A requester who is in the approver group is still refused. The group of a namespace approves for unassigned apps, also when the request
+// names no product (PRD-022), and never for a product. A namespace without a group cannot hold unassigned prod apps (GRT-027). A product
+// may go without a group (MEM-004, MEM-005); a change of it counts at once (PRD-022, PRD-023) and only its owners make it (PRD-013).
 func TestPRD021_ApproverResolution(t *testing.T) {
 	p := newPRD(t)
-	p.must(200, "PATCH", "/api/v1/namespaces/b", `{"approver_group":"b-ns-apr"}`, p.admin) // namespace group exists but must not approve shop
+	p.must(200, "PATCH", "/api/v1/namespaces/b", `{"approver_group":"b-ns-apr"}`, p.admin)
 	shopB := `{"target":"home","namespace":"b","product":"shop","reason":"release 42","duration_minutes":30}`
 	g := p.must(201, "POST", "/api/v1/access-grants", shopB, p.sop)
 	if g["product"] != "shop" || g["environment"] != "staging" || g["approver_group"] != "shop-apr" || g["environment_tier"] != "prod" {
@@ -224,18 +234,16 @@ func TestPRD021_ApproverResolution(t *testing.T) {
 			t.Errorf("%s approve = %d", who, w.Code)
 		}
 	}
-	// self-approval: a requester who is also in the approver group is still refused
 	g2 := p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","product":"shop","reason":"release 43","duration_minutes":30}`, p.sopa)
 	if w := p.do("POST", "/api/v1/access-grants/"+g2["id"].(string)+"/approve", "", p.sopa); w.Code != 403 || !strings.Contains(w.Body.String(), "self_approval") {
 		t.Fatalf("self approval = %d %s", w.Code, w.Body)
 	}
-	if w := p.do("POST", "/api/v1/access-grants/"+g2["id"].(string)+"/approve", "", p.pnsapr); w.Code != 403 { // prod ns group cannot approve a real product
+	if w := p.do("POST", "/api/v1/access-grants/"+g2["id"].(string)+"/approve", "", p.pnsapr); w.Code != 403 {
 		t.Fatalf("namespace group approves shop = %d", w.Code)
 	}
 	if a := p.must(200, "POST", "/api/v1/access-grants/"+id+"/approve", "", p.sapr); a["status"] != "active" || a["approver"] != "usr_sapr" {
 		t.Fatalf("product group approve %v", a)
 	}
-	// unassigned (and a request without product, PRD-022) resolves to the namespace group
 	u := p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","reason":"legacy fix 1","duration_minutes":30}`, p.pop)
 	if u["product"] != "unassigned" || u["approver_group"] != "p-ns-apr" {
 		t.Fatalf("unassigned grant %v", u)
@@ -247,24 +255,22 @@ func TestPRD021_ApproverResolution(t *testing.T) {
 	if a := p.must(200, "POST", "/api/v1/access-grants/"+uid+"/approve", "", p.pnsapr); a["status"] != "active" {
 		t.Fatalf("namespace group approves unassigned: %v", a)
 	}
-	// GRT-027: unassigned in a namespace without a group is impossible; a product without a group cannot exist
 	p.s.db.Exec(`UPDATE namespace SET approver_group=NULL WHERE slug='p'`)
 	if w := p.do("POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","reason":"legacy fix 2","duration_minutes":30}`, p.admin); w.Code != 409 {
 		t.Fatalf("unassigned without any group = %d", w.Code)
 	}
-	p.must(400, "POST", "/api/v1/products", `{"slug":"nogroup","name":"N"}`, p.admin)
-	p.must(400, "PATCH", "/api/v1/products/shop", `{"approver_group":""}`, p.admin)
-	p.must(403, "PATCH", "/api/v1/products/shop", `{"approver_group":"x"}`, p.sadm) // PRD-013
+	p.must(201, "POST", "/api/v1/products", `{"slug":"nogroup","name":"N"}`, p.admin)
+	p.must(200, "PATCH", "/api/v1/products/shop", `{"approver_group":""}`, p.admin)
+	p.must(200, "PATCH", "/api/v1/products/shop", `{"approver_group":"shop-apr"}`, p.admin)
+	p.must(403, "PATCH", "/api/v1/products/shop", `{"approver_group":"x"}`, p.sadm)
 	p.must(200, "PATCH", "/api/v1/products/shop", `{"approver_group":"shop-apr2"}`, p.admin)
-	if p.audits("product.approver_group_change", "success") != 1 {
+	if p.audits("product.approver_group_change", "success") != 3 {
 		t.Fatal("approver_group_change not audited")
 	}
-	// the approval check uses the CURRENT resolved group (PRD-022): the old group no longer approves
 	g3 := p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"b","product":"shop","reason":"release 44","duration_minutes":30}`, p.both)
 	if w := p.do("POST", "/api/v1/access-grants/"+g3["id"].(string)+"/approve", "", p.sapr); w.Code != 403 {
 		t.Fatalf("stale group approves = %d", w.Code)
 	}
-	// PRD-023
 	if me := p.must(200, "GET", "/api/v1/me", "", p.sapr); me["approver_for_products"] == nil {
 		t.Fatalf("/me %v", me)
 	}
@@ -275,12 +281,15 @@ func TestPRD021_ApproverResolution(t *testing.T) {
 }
 
 // PRD-020, GRT-017, PRD-043: grant scope is (target, namespace, product); staging is prod; GRT-014 audit carries product.
+// A prod environment on a non-prod namespace needs a grant, and a request for a place that is not prod is refused. Raising a tier needs
+// the typed confirmation and lowering it a global admin (PRD-046, D-122), and neither works while stacks are there. A namespace opens to
+// a product only through its own admins, and the refusal does not tell whether it exists (D-174). Two environments cannot share a place
+// (PRD-040). Only a global admin moves an app to another product, and then its grants no longer cover it (PRD-003, PRD-004).
 func TestPRD020_GrantScopeAndTier(t *testing.T) {
 	p := newPRD(t)
 	dep := func(h map[string]string, ns, stack string) *httptest.ResponseRecorder {
 		return p.do("POST", "/api/v1/namespaces/"+ns+"/stacks/"+stack+"/deployments", `{"revision":1,"confirm_safety_profile":"as_is","confirm_environment_tier":"prod","reason":"go"}`, h)
 	}
-	// staging on a non-prod namespace and target is a prod stack: it needs a grant
 	if st := jm(p.do("GET", "/api/v1/namespaces/b/stacks/api", "", p.sop)); st["environment_tier"] != "prod" {
 		t.Fatalf("staging tier %v", st)
 	}
@@ -288,13 +297,11 @@ func TestPRD020_GrantScopeAndTier(t *testing.T) {
 	if w.Code != 403 || !strings.Contains(w.Body.String(), "grant_required") || !strings.Contains(w.Body.String(), `"product":"shop"`) {
 		t.Fatalf("staging without grant = %d %s", w.Code, w.Body)
 	}
-	// a grant for shop in p...
 	g := p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","product":"shop","reason":"release 45","duration_minutes":30}`, p.both)
 	p.must(200, "POST", "/api/v1/access-grants/"+g["id"].(string)+"/approve", "", p.sapr)
 	if w := dep(p.both, "p", "api"); w.Code != 202 {
 		t.Fatalf("shop deploy under shop grant = %d %s", w.Code, w.Body)
 	}
-	// ...does not let the same user deploy other's app in the same namespace
 	if w := dep(p.both, "p", "worker"); w.Code != 403 || !strings.Contains(w.Body.String(), "grant_required") {
 		t.Fatalf("other product in a shared namespace under shop's grant = %d %s", w.Code, w.Body)
 	}
@@ -302,22 +309,25 @@ func TestPRD020_GrantScopeAndTier(t *testing.T) {
 	if !strings.Contains(auditDetails(p, "deployment.request"), `"product":"shop"`) {
 		t.Fatal("grant-gated deployment audit has no product (PRD-024)")
 	}
-	// a grant request for a scope that is not prod is refused; an environment that is prod makes it prod
 	p.must(400, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"a","product":"shop","reason":"release 46","duration_minutes":30}`, p.sop)
 	p.must(200, "PATCH", "/api/v1/products/shop/environments/dev", `{"tier":"prod","confirm_prod":"shop"}`, p.sadm)
 	p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"a","product":"shop","reason":"release 46","duration_minutes":30}`, p.sop)
-	// raising needs the typed confirmation; lowering needs global_admin (PRD-046, D-122)
 	p.must(400, "PATCH", "/api/v1/products/shop/environments/qa", `{"tier":"prod"}`, p.sadm)
 	p.must(403, "PATCH", "/api/v1/products/shop/environments/dev", `{"tier":"non-prod"}`, p.sadm)
 	p.must(200, "PATCH", "/api/v1/products/shop/environments/dev", `{"tier":"non-prod"}`, p.admin)
-	p.must(409, "PATCH", "/api/v1/products/shop/environments/dev", `{"namespace":"d"}`, p.admin) // has stacks: PRD-046
+	p.must(409, "PATCH", "/api/v1/products/shop/environments/dev", `{"namespace":"d"}`, p.admin)
 	p.must(400, "POST", "/api/v1/products/shop/environments", `{"name":"x","tier":"prod","target":"home","namespace":"d"}`, p.sadm)
 	p.must(403, "POST", "/api/v1/products/shop/environments", `{"name":"x","tier":"non-prod","target":"home","namespace":"d"}`, p.sop)
-	p.must(409, "POST", "/api/v1/products/shop/environments", `{"name":"dev2","tier":"non-prod","target":"home","namespace":"a"}`, p.sadm) // PRD-040 placement unique
+	closed := p.must(400, "POST", "/api/v1/products/shop/environments", `{"name":"sbx","tier":"non-prod","target":"home","namespace":"d"}`, p.sadm)
+	if unknown := p.must(400, "POST", "/api/v1/products/shop/environments", `{"name":"sbx","tier":"non-prod","target":"home","namespace":"zzz"}`, p.sadm); closed["code"] != "unknown_namespace" || encode(closed) != encode(unknown) {
+		t.Fatal(closed, unknown)
+	}
+	p.must(400, "PATCH", "/api/v1/products/shop/environments/qa", `{"namespace":"d"}`, p.sadm)
+	p.must(200, "PUT", "/api/v1/namespaces/d/policy", `{"allowed_products":["shop"]}`, p.admin)
+	p.must(409, "POST", "/api/v1/products/shop/environments", `{"name":"dev2","tier":"non-prod","target":"home","namespace":"a"}`, p.sadm)
 	p.must(409, "DELETE", "/api/v1/products/shop/environments/dev", "", p.sadm)
 	p.must(201, "POST", "/api/v1/products/shop/environments", `{"name":"sbx","tier":"non-prod","target":"home","namespace":"d"}`, p.sadm)
 	p.must(204, "DELETE", "/api/v1/products/shop/environments/sbx", "", p.sadm)
-	// PRD-003/PRD-004: reassignment is global_admin only, audited; the app's grants stop covering it
 	p.must(201, "POST", "/api/v1/products/shop/applications", `{"slug":"tmp","name":"T"}`, p.sop)
 	p.must(403, "PATCH", "/api/v1/products/shop/applications/tmp", `{"product":"other"}`, p.sadm)
 	p.must(200, "PATCH", "/api/v1/products/shop/applications/tmp", `{"product":"other"}`, p.admin)
@@ -333,6 +343,8 @@ func auditDetails(p *prd, action string) string {
 }
 
 // PRD CRUD: product/binding validation and the built-in unassigned product (PRD-001, PRD-006, DOM-015, PRD-010).
+// Outsiders are told nothing (MEM-002, D-166). A product with apps and an app with stacks stay (PRD-006). Apps of other tools take no
+// revisions here (PRD-005). A binding has one scope at most (PRD-010). A removal reaches the subscribers who could see the product.
 func TestPRD001_006_ProductCRUD(t *testing.T) {
 	p := newPRD(t)
 	for _, c := range []struct {
@@ -360,11 +372,11 @@ func TestPRD001_006_ProductCRUD(t *testing.T) {
 		t.Fatalf("product operator lists %v", l.Items)
 	}
 	for _, it := range l.Items {
-		if it["slug"] == "other" && it["counts"].(map[string]any)["stacks"] != float64(1) { // visible only via stacks in p? sop has no role there
-			t.Logf("counts %v", it["counts"])
+		if it["slug"] != "shop" {
+			t.Fatalf("shop operator sees %v", it["slug"])
 		}
 	}
-	if w := p.do("GET", "/api/v1/products", "", p.none); w.Code != 200 || strings.Contains(w.Body.String(), `"slug"`) {
+	if w := p.do("GET", "/api/v1/products", "", p.none); w.Code != 200 || len(jm(w)["items"].([]any)) != 0 {
 		t.Fatalf("outsider lists %s", w.Body)
 	}
 	shop := jm(p.do("GET", "/api/v1/products/shop", "", p.sop))
@@ -373,23 +385,21 @@ func TestPRD001_006_ProductCRUD(t *testing.T) {
 	}
 	p.must(200, "PATCH", "/api/v1/products/shop", `{"owner":"team-shop"}`, p.sadm)
 	p.must(409, "DELETE", "/api/v1/products/unassigned", "", p.admin)
-	p.must(409, "DELETE", "/api/v1/products/shop", "", p.admin) // has applications (PRD-006)
+	p.must(409, "DELETE", "/api/v1/products/shop", "", p.admin)
 	p.must(403, "DELETE", "/api/v1/products/x1", "", p.sadm)
 	sub, _, _ := p.s.bus.Subscribe(nil)
 	p.must(204, "DELETE", "/api/v1/products/x1", "", p.admin)
 	p.must(400, "PATCH", "/api/v1/products/unassigned", `{"name":"Renamed"}`, p.admin)
 	p.must(400, "PATCH", "/api/v1/products/unassigned", `{"approver_group":"g"}`, p.admin)
-	// application routes
 	p.must(400, "POST", "/api/v1/products/shop/applications", `{"slug":"bad_slug","name":"X"}`, p.sop)
-	p.must(403, "POST", "/api/v1/products/shop/applications", `{"slug":"x","name":"X"}`, p.pop)
+	p.must(404, "POST", "/api/v1/products/shop/applications", `{"slug":"x","name":"X"}`, p.pop)
 	p.must(409, "POST", "/api/v1/products/shop/applications", `{"slug":"api","name":"X"}`, p.sop)
 	p.must(201, "POST", "/api/v1/products/shop/applications", `{"slug":"gitops","name":"G","managed_by":"flux","external_ref":"flux/gitops"}`, p.sop)
-	p.must(400, "POST", "/api/v1/products/shop/applications", `{"slug":"g2","name":"G","external_ref":"x"}`, p.sop) // control8 apps have no external_ref
-	p.must(409, "POST", "/api/v1/products/shop/applications/gitops/stacks", `{"environment":"dev"}`, p.sop)         // tool_managed (PRD-005)
-	p.must(409, "DELETE", "/api/v1/products/shop/applications/api", "", p.sadm)                                     // has stacks
+	p.must(400, "POST", "/api/v1/products/shop/applications", `{"slug":"g2","name":"G","external_ref":"x"}`, p.sop)
+	p.must(409, "POST", "/api/v1/products/shop/applications/gitops/stacks", `{"environment":"dev"}`, p.sop)
+	p.must(409, "DELETE", "/api/v1/products/shop/applications/api", "", p.sadm)
 	p.must(204, "DELETE", "/api/v1/products/shop/applications/gitops", "", p.sadm)
 	p.must(403, "DELETE", "/api/v1/products/shop/applications/api", "", p.sop)
-	// role-binding API: product bindings, at most one scope (PRD-010)
 	p.must(400, "POST", "/api/v1/role-bindings", `{"idp_group":"g","namespace":"a","product":"shop","role":"viewer"}`, p.admin)
 	p.must(400, "POST", "/api/v1/role-bindings", `{"idp_group":"g","product":"nope","role":"viewer"}`, p.admin)
 	p.must(400, "POST", "/api/v1/role-bindings", `{"idp_group":"g","product":"shop","role":"global_admin"}`, p.admin)
@@ -408,7 +418,6 @@ func TestPRD001_006_ProductCRUD(t *testing.T) {
 			t.Errorf("no success audit for %s", a)
 		}
 	}
-	// R-8: product.removed reached a subscriber that can see products (global)
 	found := false
 	for len(sub.C) > 0 {
 		if ev := <-sub.C; ev.Type == "product.removed" {
@@ -421,15 +430,15 @@ func TestPRD001_006_ProductCRUD(t *testing.T) {
 }
 
 // 10 events (M17): product role holders get stack/deployment events and product.* events; outsiders do not;
-// access_grant.updated goes to requester, resolved approver group, product admins and global_admin (PRD-024).
+// access_grant.updated goes to requester, resolved approver group, product admins and global_admin (PRD-024), who can read the grant too
+// (AUTH-041). A product admin cannot revoke it (GRT-024).
 func TestPRD011_024_Events(t *testing.T) {
 	p := newPRD(t)
 	pr := func(id string, groups ...string) *auth.Principal {
 		return &auth.Principal{ID: id, Groups: groups, AuthMethod: "oidc"}
 	}
-	sop, sadm, other, oapr, sapr, admin := pr("u1", "sop"), pr("u2", "sadm"), pr("u3", "unbound"), pr("u4", "oth-apr"), pr("u5", "shop-apr"), pr("u6")
+	sop, sadm, other, oapr, sapr, admin := pr("u1", "sop"), pr("u2", "sadm"), pr("u3", "unbound"), pr("u4", "oth-apr"), pr("u5", "shop-apr"), pr("u6", "ga")
 	p.bind("ev_ga", "ga", "", "", "global_admin")
-	admin = pr("u6", "ga")
 	var shopID string
 	p.s.db.QueryRow(`SELECT id FROM product WHERE slug='shop'`).Scan(&shopID)
 	sub, _, _ := p.s.bus.Subscribe(nil)
@@ -438,7 +447,10 @@ func TestPRD011_024_Events(t *testing.T) {
 	}
 	p.s.wg.Wait()
 	p.must(200, "PATCH", "/api/v1/products/shop", `{"description":"x"}`, p.sadm)
-	p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","product":"shop","reason":"release 47","duration_minutes":30}`, p.sop)
+	g := p.must(201, "POST", "/api/v1/access-grants", `{"target":"home","namespace":"p","product":"shop","reason":"release 47","duration_minutes":30}`, p.sop)
+	grant := "/api/v1/access-grants/" + g["id"].(string)
+	p.must(200, "GET", grant, "", p.sadm)
+	p.must(403, "POST", grant+"/revoke", `{"reason":"not mine to end"}`, p.sadm)
 	seen := map[string]int{}
 	for len(sub.C) > 0 {
 		ev := <-sub.C
@@ -468,6 +480,7 @@ func TestPRD011_024_Events(t *testing.T) {
 }
 
 // PRD-030, PRD-031, PRD-011: the matrix lists the product's environments and applications, only what the caller sees.
+// The viewer of a namespace is not a member of the product (MEM-002). Stacks from before products share a column without an environment.
 func TestPRD030_Overview(t *testing.T) {
 	p := newPRD(t)
 	p.must(202, "POST", "/api/v1/namespaces/a/stacks/api/deployments", `{"revision":1,"confirm_safety_profile":"as_is","confirm_environment_tier":"non-prod","reason":"go"}`, p.sop)
@@ -495,12 +508,8 @@ func TestPRD030_Overview(t *testing.T) {
 		t.Fatalf("totals %v", tot)
 	}
 	p.bind("ov_nv", "nv", "a", "", "viewer")
-	ov = p.must(200, "GET", "/api/v1/products/shop/overview", "", p.user("nv", `["nv"]`)) // namespace viewer: only their cell
-	if cells := ov["applications"].([]any)[0].(map[string]any)["cells"].([]any); len(cells) != 1 {
-		t.Fatalf("namespace viewer sees %d cells", len(cells))
-	}
+	p.must(404, "GET", "/api/v1/products/shop/overview", "", p.user("nv", `["nv"]`))
 	p.must(404, "GET", "/api/v1/products/shop/overview", "", p.none)
-	// legacy stacks form a column without environment name
 	un := p.must(200, "GET", "/api/v1/products/unassigned/overview", "", p.admin)
 	legacy := un["environments"].([]any)
 	if len(legacy) != 1 || legacy[0].(map[string]any)["name"] != nil || legacy[0].(map[string]any)["namespace"] != "p" {
@@ -512,6 +521,7 @@ func TestPRD030_Overview(t *testing.T) {
 }
 
 // 12 API table: asset list filter by product, deprecated POST product param, application slug resolution.
+// Without a product, an app is unassigned. A product the caller is not in is not found (API-005).
 func TestPRD_AssetsFilterAndLegacy(t *testing.T) {
 	p := newPRD(t)
 	names := func(path string) string {
@@ -532,7 +542,7 @@ func TestPRD_AssetsFilterAndLegacy(t *testing.T) {
 	if got := names("/api/v1/namespaces/p/assets?product=unassigned"); got != "unassigned/web" {
 		t.Fatalf("filter unassigned: %s", got)
 	}
-	a := p.must(201, "POST", "/api/v1/namespaces/a/assets", `{"slug":"legacy","name":"L"}`, p.admin) // default product
+	a := p.must(201, "POST", "/api/v1/namespaces/a/assets", `{"slug":"legacy","name":"L"}`, p.admin)
 	if a["product"] != "unassigned" || a["namespace"] != "a" {
 		t.Fatalf("legacy create %v", a)
 	}
@@ -540,5 +550,54 @@ func TestPRD_AssetsFilterAndLegacy(t *testing.T) {
 	if a["product"] != "shop" || a["namespace"] != nil {
 		t.Fatalf("legacy create with product %v", a)
 	}
-	p.must(404, "POST", "/api/v1/namespaces/a/assets", `{"slug":"nope","name":"L","product":"other"}`, p.pop) // API-005: pop cannot see other at all
+	p.must(404, "POST", "/api/v1/namespaces/a/assets", `{"slug":"nope","name":"L","product":"other"}`, p.pop)
+}
+
+// API-010: one request shows the newest deployment of every stack the caller can see, and older ones that still wait for approval, page
+// by page and newest first. A removed stack is left out.
+func TestAPI010_CurrentDeployments(t *testing.T) {
+	p := newPRD(t)
+	add := func(id, ns, app, status string) {
+		t.Helper()
+		n, err := store.Exec(p.s.db, `INSERT INTO deployment(id,stack_id,action,status,requested_by,created_at,updated_at)
+			SELECT ?,st.id,'apply',?,'x','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z' FROM stack st JOIN namespace n ON n.id=st.namespace_id WHERE n.slug=? AND st.slug=?`, id, status, ns, app)
+		if err != nil || n != 1 {
+			t.Fatal(id, n, err)
+		}
+	}
+	add("old", "a", "api", "succeeded")
+	add("asks", "a", "api", "pending_approval")
+	add("newest", "a", "api", "failed")
+	add("theirs", "p", "worker", "succeeded")
+	add("gone", "b", "api", "succeeded")
+	if _, err := store.Exec(p.s.db, `UPDATE stack SET state='removed' WHERE namespace_id=(SELECT id FROM namespace WHERE slug='b')`); err != nil {
+		t.Fatal(err)
+	}
+	read := func(who map[string]string, query string) (ids []string, next string) {
+		t.Helper()
+		var got struct {
+			Items []struct{ ID string }
+			Next  string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(p.do("GET", "/api/v1/deployments"+query, "", who).Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range got.Items {
+			ids = append(ids, d.ID)
+		}
+		return ids, got.Next
+	}
+	for name, c := range map[string]struct {
+		who  map[string]string
+		want []string
+	}{"admin": {p.admin, []string{"theirs", "newest", "asks"}}, "operator of shop": {p.sop, []string{"newest", "asks"}}, "nobody": {p.none, nil}} {
+		if got, _ := read(c.who, ""); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+	first, next := read(p.admin, "?limit=2")
+	rest, end := read(p.admin, "?limit=2&cursor="+next)
+	if !slices.Equal(append(first, rest...), []string{"theirs", "newest", "asks"}) || end != "" {
+		t.Fatal(first, rest, end)
+	}
 }

@@ -20,12 +20,30 @@ type fakeDriver struct {
 	mu                        sync.Mutex
 	calls                     []string
 	precheck, apply, teardown error
-	gate                      chan struct{}       // Apply blocks until closed
-	hook                      func(rt.Plan) error // M11: scripted Apply outcome, overrides apply
+	// gate makes Apply wait until it is closed.
+	gate chan struct{}
+	// hook decides how Apply ends, instead of apply.
+	hook func(rt.Plan) error
+	// exists is a namespace that the cluster already has.
+	exists       string
+	nsErr, adopt error
 }
 
 func (f *fakeDriver) rec(c string)                            { f.mu.Lock(); f.calls = append(f.calls, c); f.mu.Unlock() }
 func (f *fakeDriver) Precheck(context.Context, rt.Plan) error { f.rec("precheck"); return f.precheck }
+func (f *fakeDriver) NamespaceExists(_ context.Context, name string) (bool, error) {
+	return name == f.exists, f.nsErr
+}
+func (f *fakeDriver) Adopt(context.Context, rt.Plan) (string, bool, error) {
+	f.rec("adopt")
+	return "took over\n", f.adopt == nil || f.adopt.Error() != "nothing runs", f.adoptErr()
+}
+func (f *fakeDriver) adoptErr() error {
+	if f.adopt != nil && f.adopt.Error() == "nothing runs" {
+		return nil
+	}
+	return f.adopt
+}
 func (f *fakeDriver) Apply(_ context.Context, p rt.Plan) (string, error) {
 	f.rec("apply")
 	if f.gate != nil {
@@ -96,6 +114,7 @@ func (m *m7) stack() map[string]any {
 }
 
 // K8S-041, K8S-040, DOM-001, DOM-009, R-8: apply flow, audit, deployment.updated queued -> running -> succeeded, per-viewer filter.
+// Without an inventory engine there is no wait for health.
 func TestM7_ApplySucceeds(t *testing.T) {
 	m := newM7(t)
 	m.revision(cm)
@@ -109,7 +128,7 @@ func TestM7_ApplySucceeds(t *testing.T) {
 	if got["status"] != "succeeded" || got["output"] == "" || got["error"] != nil || got["started_at"] == nil || got["finished_at"] == nil {
 		t.Fatalf("%v", got)
 	}
-	if strings.Join(m.drv.calls, ",") != "precheck,apply,prune" { // 08: precheck, apply, prune (the health wait needs the inventory engine, M10)
+	if strings.Join(m.drv.calls, ",") != "precheck,apply,prune" {
 		t.Fatalf("calls %v", m.drv.calls)
 	}
 	if st := m.stack(); st["state"] != "active" || st["desired_revision"] != float64(1) || st["safety_profile"] != "as_is" {
@@ -119,11 +138,11 @@ func TestM7_ApplySucceeds(t *testing.T) {
 	for len(sub.C) > 0 {
 		ev := <-sub.C
 		if ev.Type == "deployment.updated" {
-			data := ev.Data.(map[string]any)
-			if _, has := data["output"]; has {
+			data := ev.Data.(Deployment)
+			if data.Output != nil {
 				t.Fatal("event carries output (AUTH-043)")
 			}
-			seq = append(seq, data["status"].(string))
+			seq = append(seq, data.Status)
 			if !m.s.visible(&auth.Principal{ID: "u", Groups: []string{"va"}}, ev) || m.s.visible(&auth.Principal{ID: "u2"}, ev) {
 				t.Fatal("deployment.updated filter")
 			}
@@ -186,6 +205,8 @@ func TestDOM001_OneOpenDeployment(t *testing.T) {
 }
 
 // POL-R9, DOM-004, API-005: database first apply needs a second admin; viewers cannot approve; reject and cancel.
+// An admin does not approve their own request. The requester or an admin cancels one that has not started. A change to the database needs
+// approval again.
 func TestPOLR9_ApprovalFlow(t *testing.T) {
 	m := newM7(t)
 	m.revision(pg)
@@ -206,7 +227,6 @@ func TestPOLR9_ApprovalFlow(t *testing.T) {
 	if c := post(m.other, "approve", ""); c != 404 {
 		t.Fatalf("outsider approve %d", c)
 	}
-	// a namespace admin who is also the requester cannot approve their own request
 	_, own := m.deploy(m.aa, 1)
 	if own["status"] != "pending_approval" {
 		t.Fatalf("%v", own)
@@ -234,8 +254,7 @@ func TestPOLR9_ApprovalFlow(t *testing.T) {
 	if c := post(m.admin, "approve", ""); c != 409 {
 		t.Fatalf("re-approve %d", c)
 	}
-	// cancel: requester or admin, only before running
-	m.revision(strings.Replace(pg, "postgres:16", "postgres:17", 1)) // changed database spec: approval again
+	m.revision(strings.Replace(pg, "postgres:16", "postgres:17", 1))
 	_, d2 := m.deploy(m.op, 2)
 	id2 := d2["id"].(string)
 	if c := m.do("POST", "/api/v1/deployments/"+id2+"/cancel", "", m.viewer).Code; c != 403 {
@@ -255,6 +274,7 @@ func TestPOLR9_ApprovalFlow(t *testing.T) {
 }
 
 // 08 Teardown, POL-R10, D-37: DELETE on a deployed stack requests a teardown; success removes the stack.
+// Tearing down a database waits for approval (POL-R10).
 func TestM7_Teardown(t *testing.T) {
 	m := newM7(t)
 	m.revision(cm)
@@ -294,7 +314,6 @@ func TestM7_Teardown(t *testing.T) {
 	if w := m.do("DELETE", "/api/v1/namespaces/a/stacks/s1", `{"reason":"again"}`, m.op); w.Code != 409 {
 		t.Fatalf("removed stack: %d", w.Code)
 	}
-	// POL-R10: database stack -> pending_approval
 	m2 := newM7(t)
 	m2.revision(pg)
 	m2.deploy(m2.op, 1)
@@ -309,10 +328,12 @@ func TestM7_Teardown(t *testing.T) {
 }
 
 // D-22/K8S-044, GRT (M8 pending, D-71), API-003: refusals before anything is queued.
+// Refused before anything is queued: a revision that breaks the policy (DOM-003), prod without a grant (GRT-011), an app of Argo CD, and
+// a target that does not answer.
 func TestM7_Refusals(t *testing.T) {
 	m := newM7(t)
 	m.revision(cm)
-	m.revision("apiVersion: v1\nkind: Secret\nmetadata: {name: s}\n") // revision 2: policy-violating, DOM-003
+	m.revision("apiVersion: v1\nkind: Secret\nmetadata: {name: s}\n")
 	body := func(rev, prof, tier string) string {
 		return `{"revision":` + rev + `,"confirm_safety_profile":"` + prof + `","confirm_environment_tier":"` + tier + `"}`
 	}
@@ -328,20 +349,17 @@ func TestM7_Refusals(t *testing.T) {
 			t.Errorf("%s = %d want %d", c.body, got, c.want)
 		}
 	}
-	// prod stack: refused without a grant (GRT-011), with scope, nothing queued
 	m.s.db.Exec(`UPDATE target SET environment_tier='prod'`)
 	w := m.do("POST", "/api/v1/namespaces/a/stacks/s1/deployments", body("1", "as_is", "prod"), m.op)
 	if w.Code != 403 || !strings.Contains(w.Body.String(), `"grant_required"`) || !strings.Contains(w.Body.String(), `"scope"`) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	m.s.db.Exec(`UPDATE target SET environment_tier='non-prod'`)
-	// Argo-managed asset
 	m.s.db.Exec(`UPDATE asset SET managed_by='argo'`)
 	if w := m.do("POST", "/api/v1/namespaces/a/stacks/s1/deployments", body("1", "as_is", "non-prod"), m.op); w.Code != 409 || !strings.Contains(w.Body.String(), "argo_managed") {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	m.s.db.Exec(`UPDATE asset SET managed_by='control8'`)
-	// unreachable target -> 503, nothing queued
 	m.s.targets = targets.NewChecker([]targets.Spec{{Name: "home", Kind: "kubernetes"}}, func(targets.Spec) (targets.Versioner, error) { return nil, errors.New("x") })
 	m.s.targets.Check("home")
 	if w := m.do("POST", "/api/v1/namespaces/a/stacks/s1/deployments", body("1", "as_is", "non-prod"), m.op); w.Code != 503 {
@@ -405,11 +423,14 @@ func TestK8S005_RBACManifest(t *testing.T) {
 			}
 		}
 	}
-	for _, res := range []string{"deployments", "statefulsets", "daemonsets", "jobs", "cronjobs", "services", "configmaps", "persistentvolumeclaims",
+	for _, res := range []string{"deployments", "statefulsets", "daemonsets", "jobs", "cronjobs", "services", "configmaps",
 		"serviceaccounts", "ingresses", "networkpolicies", "horizontalpodautoscalers", "poddisruptionbudgets"} {
 		if verbs[res] != "get,list,watch,create,patch,delete" {
 			t.Errorf("%s verbs = %q", res, verbs[res])
 		}
+	}
+	if got := verbs["persistentvolumeclaims"]; got != "get,list,watch,create,patch" {
+		t.Errorf("D-37: persistentvolumeclaims verbs = %q", got)
 	}
 	if verbs["pods"] != "get,list,watch" || verbs["namespaces"] != "get,create" || len(verbs) != 15 {
 		t.Errorf("pods=%q namespaces=%q resources=%d", verbs["pods"], verbs["namespaces"], len(verbs))

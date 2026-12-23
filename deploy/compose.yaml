@@ -1,3 +1,4 @@
+# Listens on this machine only: put the reverse proxy that terminates TLS in front, or set C8_BIND to another address.
 name: control8
 services:
   control8:
@@ -6,11 +7,13 @@ services:
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     env_file:
       - {path: ./control8.env, required: false}
       - {path: ./control8.secrets.env, required: false}
     environment:
       C8_PUBLIC_URL: ${C8_PUBLIC_URL:-http://localhost:8000}
     volumes: [control8-data:/var/lib/control8]
-    ports: ["${C8_PORT:-8000}:8000"]
+    ports: ["${C8_BIND:-127.0.0.1}:${C8_PORT:-8000}:8000"]
 volumes: {control8-data: {}}

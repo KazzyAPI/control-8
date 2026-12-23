@@ -99,3 +99,12 @@ cases:
   - {kind: Deployment, metadata: {name: web, generation: 2, labels: {control-8/revision: "2"}}, spec: {replicas: 1}, status: {observedGeneration: 2, replicas: 1, updatedReplicas: 1}}
   - {kind: Pod, metadata: {name: web-api-7d9-abc, creationTimestamp: "2026-01-01T00:00:05Z", ownerReferences: [{kind: ReplicaSet, name: web-api-7d9}]}, status: {containerStatuses: [{state: {waiting: {reason: CrashLoopBackOff}}}]}}
   want: {healthy: false, failed: false}
+- name: init container cannot start
+  rev: 1
+  now: "2026-01-01T00:05:00Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: [{kind: Deployment, metadata: {name: web}}]
+  cached:
+  - {kind: Deployment, metadata: {name: web, generation: 1, labels: {control-8/revision: "1"}}, spec: {replicas: 1}, status: {observedGeneration: 1, updatedReplicas: 1, replicas: 1}}
+  - {kind: Pod, metadata: {name: web-abc-1, creationTimestamp: "2026-01-01T00:01:00Z", ownerReferences: [{kind: ReplicaSet, name: web-abc}]}, status: {startTime: "2026-01-01T00:01:00Z", initContainerStatuses: [{state: {waiting: {reason: CrashLoopBackOff}}}], containerStatuses: [{state: {waiting: {reason: PodInitializing}}}]}}
+  want: {healthy: false, failed: true, reason: "pod web-abc-1: CrashLoopBackOff"}

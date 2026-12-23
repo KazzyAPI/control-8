@@ -1,0 +1,67 @@
+# Optional (D-181): a vulnerability scanner for the production checks. It runs Trivy next to Control 8, which asks it about every image
+# before a production release. docs/ops/install.md has the command that connects the two. Already have a scanner? Skip this file.
+apiVersion: v1
+kind: Service
+metadata: {name: control8-scanner, namespace: control8}
+spec:
+  selector: {app: control8-scanner}
+  ports: [{port: 8080}]
+---
+# Only Control 8 asks. It also has to know the token.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: control8-scanner, namespace: control8}
+spec:
+  podSelector: {matchLabels: {app: control8-scanner}}
+  policyTypes: [Ingress]
+  ingress: [{from: [{podSelector: {matchLabels: {app: control8}}}], ports: [{port: 8080}]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: control8-scanner, namespace: control8}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: control8-scanner}}
+  template:
+    metadata: {labels: {app: control8-scanner}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      initContainers:
+        # Brings the program and today's list of known vulnerabilities, which the scanner then keeps up to date.
+        - name: trivy
+          image: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          command: [sh, -c, cp /usr/local/bin/trivy /trivy/ && trivy image --download-db-only]
+          env:
+            - {name: TRIVY_CACHE_DIR, value: /trivy/cache}
+          securityContext: &locked {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: &room {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}
+          volumeMounts:
+            - {name: trivy, mountPath: /trivy}
+            - {name: tmp, mountPath: /tmp}
+      containers:
+        - name: scanner
+          image: ghcr.io/kazzyapi/control-8:dev
+          imagePullPolicy: IfNotPresent
+          args: [trivy-adapter]
+          env:
+            - {name: PATH, value: /trivy}
+            - {name: TRIVY_CACHE_DIR, value: /trivy/cache}
+            - {name: DOCKER_CONFIG, value: /registry}
+            - {name: C8_SCANNER_TOKEN, valueFrom: {secretKeyRef: {name: control8-secrets, key: C8_SCANNER_TOKEN}}}
+            # Counts only what has a fix:
+            # - {name: TRIVY_IGNORE_UNFIXED, value: "true"}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: 8080}}
+          securityContext: *locked
+          resources: *room
+          volumeMounts:
+            - {name: trivy, mountPath: /trivy}
+            - {name: tmp, mountPath: /tmp}
+            - {name: registry, mountPath: /registry, readOnly: true}
+      volumes:
+        - {name: trivy, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        # Private images: kubectl -n control8 create secret docker-registry control8-registry --docker-server=... --docker-username=... --docker-password=...
+        - name: registry
+          secret: {secretName: control8-registry, optional: true, items: [{key: .dockerconfigjson, path: config.json}]}
