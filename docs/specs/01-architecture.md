@@ -98,7 +98,7 @@ Selected by `stack.runtime`. v1 ships `kubernetes`; `docker` lands in the Docker
 | OIDC | `github.com/coreos/go-oidc/v3`, `golang.org/x/oauth2` |
 | Passwords | `golang.org/x/crypto/argon2` |
 | Live updates | In-process bus + Server-Sent Events (stdlib `net/http` flushing; no library) |
-| Frontend | React 19, Vite, TypeScript (strict), MUI + Emotion (D-177), TanStack Query, `react-router`, `openapi-typescript` + `openapi-fetch`; Node 22 LTS for builds only |
+| Frontend | React 19, Vite, TypeScript (strict), MUI + Emotion (D-177), TanStack Query, `react-router`, `openapi-typescript` + `openapi-fetch`; Node 26 LTS for builds only |
 | Tests | `testing`, `httptest`, `github.com/oauth2-proxy/mockoidc`, `k8s.io/client-go/dynamic/fake`; build tag `k8s` for tests against a real cluster (kind or k3d); build tag `integration` for Docker-backed tests (later); Vitest + Testing Library and Playwright (+ `@axe-core/playwright`) for the SPA |
 | Logging | `log/slog` JSON |
 
