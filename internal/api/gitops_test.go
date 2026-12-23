@@ -111,7 +111,7 @@ func TestGIT009_MergeDoesNotSkipTheGate(t *testing.T) {
 	g := newGit(t)
 	g.set(`{"critical":0,"high":1,"medium":0,"low":0}`)
 	st := g.sync()
-	if st["dev"]["status"] != "synced" || st["prod"]["status"] != "blocked" || !strings.Contains(st["prod"]["message"].(string), "1 known vulnerabilities") {
+	if st["dev"]["status"] != "synced" || st["prod"]["status"] != "blocked" || !strings.Contains(st["prod"]["message"].(string), "1 known vulnerability ") {
 		t.Fatal(st)
 	}
 	if n := g.audits("git.release", "failed"); n != 1 {

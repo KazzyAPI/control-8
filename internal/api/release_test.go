@@ -151,16 +151,17 @@ func TestREL004_Blocks(t *testing.T) {
 	e := newRel(t)
 	n := e.rev("p", job("ghcr.io/acme/api:1"), "managed_rollout")
 	for name, c := range map[string]struct {
-		vulns, code string
-		status      int
+		vulns, code, says string
+		status            int
 	}{
-		"low finding":  {`{"critical":0,"high":0,"medium":0,"low":1}`, "image_vulnerable", 422},
-		"unrated":      {`{"critical":0,"high":0,"medium":0,"low":0,"unknown":1}`, "image_vulnerable", 422},
-		"scanner down": {"", "scan_unavailable", 503},
-		"half report":  {`{"critical":0}`, "scan_unavailable", 503},
+		"low finding":  {`{"critical":0,"high":0,"medium":0,"low":1}`, "image_vulnerable", "1 known vulnerability at or above the limit (any).", 422},
+		"two findings": {`{"critical":1,"high":0,"medium":0,"low":1}`, "image_vulnerable", "2 known vulnerabilities at or above the limit (any).", 422},
+		"unrated":      {`{"critical":0,"high":0,"medium":0,"low":0,"unknown":1}`, "image_vulnerable", "gets no security fixes any more.", 422},
+		"scanner down": {"", "scan_unavailable", "", 503},
+		"half report":  {`{"critical":0}`, "scan_unavailable", "", 503},
 	} {
 		e.set(c.vulns)
-		if got, d := e.ship("p", n, "managed_rollout", "", e.sop); got != c.status || d["code"] != c.code || d["checks"] == nil {
+		if got, d := e.ship("p", n, "managed_rollout", "", e.sop); got != c.status || d["code"] != c.code || d["checks"] == nil || !strings.HasSuffix(d["detail"].(string), c.says) {
 			t.Errorf("%s = %d %v", name, got, d)
 		}
 	}
@@ -185,10 +186,10 @@ func TestREL004_Blocks(t *testing.T) {
 	e.must(200, "PUT", "/api/v1/policies/global", `{"allowed_safety_profiles":["managed_rollout","as_is"],"block_severity":"high"}`, e.admin)
 	e.must(400, "PUT", "/api/v1/policies/global", `{"allowed_safety_profiles":["managed_rollout"],"block_severity":"none"}`, e.admin)
 	n = e.rev("p", job("ghcr.io/acme/api:1"), "managed_rollout")
-	e.set(`{"critical":0,"high":0,"medium":3,"low":1}`)
+	e.set(`{"critical":0,"high":0,"medium":3,"low":1,"unknown":1}`)
 	e.must(200, "PUT", "/api/v1/namespaces/p/policy", `{"block_severity":"medium"}`, e.admin)
-	if c, _ := e.ship("p", n, "managed_rollout", "", e.sop); c != 422 {
-		t.Errorf("stricter namespace limit = %d", c)
+	if c, d := e.ship("p", n, "managed_rollout", "", e.sop); c != 422 || d["detail"] != "3 known vulnerabilities at or above the limit (medium)." {
+		t.Errorf("stricter namespace limit = %d %v", c, d)
 	}
 	e.must(200, "PUT", "/api/v1/namespaces/p/policy", `{"block_severity":"critical"}`, e.admin)
 	if c, d := e.ship("p", n, "managed_rollout", "", e.sop); c != 202 {

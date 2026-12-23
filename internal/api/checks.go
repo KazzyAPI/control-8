@@ -99,7 +99,7 @@ func (s *server) scanImages(ctx context.Context, x Stack, images []string, accep
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.ScannerTimeout)
 	defer cancel()
-	blocked, excepted := 0, 0
+	blocked, excepted, unrated := 0, 0, ""
 	for _, ref := range images {
 		counts, err := s.scanner.Scan(ctx, ref)
 		if err != nil {
@@ -112,17 +112,27 @@ func (s *server) scanImages(ctx context.Context, x Stack, images []string, accep
 			excepted += one.Blocking
 		} else {
 			blocked += one.Blocking
+			if one.Blocking > counts.Blocking("low") {
+				unrated = " Unknown severity can also mean that the distribution in the image gets no security fixes any more."
+			}
 		}
 	}
 	switch {
 	case blocked > 0:
-		return c, unfit("image_vulnerable", fmt.Sprintf("%d known vulnerabilities at or above the limit (%s).", blocked, rules.BlockSeverity))
+		return c, unfit("image_vulnerable", fmt.Sprintf("%s at or above the limit (%s).%s", vulnerabilities(blocked), rules.BlockSeverity, unrated))
 	case excepted > 0:
-		c.Status, c.Detail = exception, fmt.Sprintf("%d known vulnerabilities covered by an exception.", excepted)
+		c.Status, c.Detail = exception, vulnerabilities(excepted)+" covered by an exception."
 	default:
 		c.Detail = "No known vulnerabilities at or above the limit (" + rules.BlockSeverity + ")."
 	}
 	return c, nil
+}
+
+func vulnerabilities(n int) string {
+	if n == 1 {
+		return "1 known vulnerability"
+	}
+	return fmt.Sprintf("%d known vulnerabilities", n)
 }
 
 // unscanned says why an image has no report. Where the scanner is and why it cannot be reached stays in the log.
