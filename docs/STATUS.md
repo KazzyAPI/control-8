@@ -1,10 +1,10 @@
 # Control 8: what is built, and what was checked
 
-Built: everything up to M17c in the [roadmap](specs/07-roadmap.md), and what the owner asked for on top of it. That is automatic production releases with a vulnerability scan, apps in Git, versions from the UI and from pipelines, taking over apps that already run, sign-in with every provider, a setup guide, log forwarding, and the UI in Material (MUI). The [decision log](specs/README.md) has the reasons (D-153 to D-181).
+Built: everything up to M17c in the [roadmap](specs/07-roadmap.md), and what the owner asked for on top of it. That is automatic production releases with a vulnerability scan, apps in Git, versions from the UI and from pipelines, taking over apps that already run, sign-in with every provider, a setup guide, log forwarding, and the UI in Material (MUI). The [decision log](specs/README.md) has the reasons (D-153 to D-184).
 
 ## Checked by CI
 
-On every pull request, on `main` and once a week: Go unit tests with the race detector, Go tests against a kind cluster, UI unit tests, browser tests with an accessibility check, known vulnerabilities in every Go and npm package, and the release image installed from `deploy/kubernetes` with `scripts/smoke.sh` run against it.
+On every pull request, on `main` and once a week: Go unit tests with the race detector, Go tests against a kind cluster, UI unit tests, browser tests with an accessibility check, known vulnerabilities in every Go and npm package, the release image installed from `deploy/kubernetes` with `scripts/smoke.sh` run against it, and a build of that image for ARM.
 
 ## Checked by hand
 
@@ -15,8 +15,8 @@ On a developer's Mac, 2026-12-23 and 24, with the real binary and a real browser
 | Twelve kinds of people: releases, approvals, exceptions, pipelines, Git, taking over an app, and every address in the API for each of them (D-166) | They sign in through a stand-in provider |
 | Setup guide, from an empty installation to a first app that Git deployed | With a stand-in Git host; the connect command also against a public repository on GitHub |
 | Sign-in (D-180): the guide's command, a refused stranger, the wrong group, a provider that does not answer | In a cluster, with stand-ins that are as strict as GitLab and GitHub Enterprise. Unit tests imitate the answers of each provider in [sign-in.md](ops/sign-in.md) |
-| Scanner (D-181): a clean image goes to production by itself, `alpine:3.14.0` and `nginx:1.21.0` are blocked | In a cluster, with the real Trivy |
-| Installation from `deploy/kubernetes`, the rights of its service account, a restart, `deploy/compose.yaml` | With the image built from the `Dockerfile` |
+| Scanner (D-181): a clean image goes to production by itself, `alpine:3.14.0`, `alpine:3.14.10` and `nginx:1.21.0` are blocked | In a cluster, with the real Trivy |
+| Installation from `deploy/kubernetes` with the rights of its service account, and from `deploy/compose.yaml`: sign-in, a restart, the data is still there | With the same program in a quicker build of the image, on ARM. CI installs the one from the `Dockerfile`, on Kubernetes only and on amd64 |
 | Log lines | They arrive over OTLP and HTTP. Loki, Elasticsearch, OpenSearch and Splunk got them as stand-ins; for Datadog and CloudWatch only the configuration was checked |
 | `staticcheck` and `gosec` | Clean; the `gosec` notes that are left were read and are harmless |
 
