@@ -59,6 +59,34 @@ it('UI-021: a stream that the browser gave up on continues after the last event'
   await waitFor(() => expect(stream()?.url).toBe('/api/v1/events?last_event_id=42'), { timeout: 4000 })
 })
 
+it('UI-020: a tab that nobody sees lets go of the stream, and reads everything again when it is shown', async () => {
+  const server = await visit('/')
+  await screen.findByText('Connected')
+  const visibility = vi.spyOn(document, 'visibilityState', 'get')
+  const turn = (state: DocumentVisibilityState) =>
+    act(() => {
+      visibility.mockReturnValue(state)
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+  turn('hidden')
+  expect(FakeStream.open.size).toBe(0)
+  server.world.products = [{ ...server.world.products[0], name: 'Store' }]
+  turn('visible')
+  expect(await screen.findByText('Store')).toBeTruthy()
+  expect(screen.getByText('Connected')).toBeTruthy()
+  expect([...FakeStream.open].map(({ url }) => url)).toEqual(['/api/v1/events'])
+  visibility.mockRestore()
+})
+
+it('UI-020: a refused stream asks at once who is signed in, not only when it is back', async () => {
+  const server = await visit('/')
+  await screen.findByText('Connected')
+  server.world.me = principal({ display_name: 'Somebody else' })
+  act(() => stream().drop(true))
+  expect(await screen.findByRole('button', { name: /Somebody else/ })).toBeTruthy()
+  expect(FakeStream.open.size).toBe(0)
+})
+
 it('UI-025: an ended session leaves only the way to sign in again', async () => {
   const server = await visit('/')
   act(() => server.emit('session.ended', { reason: 'expired' }))

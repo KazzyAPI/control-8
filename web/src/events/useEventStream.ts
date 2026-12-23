@@ -1,6 +1,7 @@
 import { useQueryClient, type DefaultOptions } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError } from '../api/client'
+import { me } from '../api/queries'
 import { connecting, step, type Connection, type Signal } from './connection'
 import { applyEvent, EVENT_TYPES, type ServerEvent } from './dispatch'
 
@@ -15,8 +16,9 @@ export const queryDefaults = (live: boolean): DefaultOptions['queries'] => ({
 })
 
 /**
- * Keeps the one event stream of this tab open (UI-020, UI-021). The browser reconnects by itself after a short drop. When it gives up,
- * the stream is opened again and continues after the last event. After any gap everything on screen is read again.
+ * Keeps the one event stream of this tab open while somebody can see the tab (UI-020, UI-021, D-184). The browser reconnects by itself
+ * after a short drop. When it gives up, because the server refused, the session may be over, so that is asked again; then the stream is
+ * opened again and continues after the last event. After any gap everything on screen is read again.
  */
 export function useEventStream() {
   const client = useQueryClient()
@@ -57,14 +59,32 @@ export function useEventStream() {
         missed = true
         setLive(false)
         signal('error')
-        if (stream.readyState === EventSource.CLOSED) timer = setTimeout(open, REOPEN_MS)
+        if (stream.readyState !== EventSource.CLOSED) return
+        void client.invalidateQueries({ queryKey: me.queryKey })
+        timer = setTimeout(open, REOPEN_MS)
       }
       EVENT_TYPES.forEach((type) => stream.addEventListener(type, receive))
     }
 
+    const follow = () => {
+      if (document.visibilityState !== 'hidden') {
+        signal('shown')
+        open()
+        return
+      }
+      close()
+      lastEvent = ''
+      missed = true
+      signal('hidden')
+    }
+
     reopen.current = open
-    open()
-    return close
+    follow()
+    document.addEventListener('visibilitychange', follow)
+    return () => {
+      document.removeEventListener('visibilitychange', follow)
+      close()
+    }
   }, [client])
 
   return { connection, retry: useCallback(() => reopen.current(), []) }

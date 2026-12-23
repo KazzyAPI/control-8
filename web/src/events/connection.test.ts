@@ -23,6 +23,16 @@ it('UI-023: a stream that never opens is stale after five seconds', () => {
   expect(staleness(connecting(0), 5001)).toBe('amber')
 })
 
+it('UI-020: a hidden tab is no outage, and starts afresh when it is shown', () => {
+  const hidden = step(step(connecting(0), 'open', 1000), 'hidden', 5000)
+  expect(staleness(hidden, 999_000)).toBe('none')
+  const shown = step(hidden, 'shown', 999_000)
+  expect(staleness(shown, 1_004_000)).toBe('none')
+  expect(staleness(shown, 1_004_001)).toBe('amber')
+  expect(shown.lastLive).toBe(5000)
+  expect(step(step(connecting(0), 'hidden', 10), 'shown', 20).lastLive).toBeNull()
+})
+
 it('UI-025: an ended session stays ended', () => {
   const ended = step(connecting(0), 'session_ended', 10)
   expect(step(ended, 'open', 20).status).toBe('ended')
