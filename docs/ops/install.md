@@ -70,10 +70,12 @@ With a scanner, every production release is scanned first, and blocked if the sc
 ```sh
 kubectl -n control8 patch secret control8-secrets -p "{\"stringData\":{\"C8_SCANNER_TOKEN\":\"$(openssl rand -hex 32)\"}}"
 kubectl -n control8 patch configmap control8-config -p '{"data":{"C8_SCANNER_URL":"http://control8-scanner.control8.svc:8080"}}'
+kubectl -n control8 delete deployment control8-scanner --ignore-not-found
 kubectl apply -f deploy/kubernetes/scanner.yaml
-kubectl -n control8 rollout restart deployment/control8 deployment/control8-scanner
+kubectl -n control8 rollout restart deployment/control8
 ```
 
+- The commands can be run again, for example after a change to `scanner.yaml`. That sets a new token.
 - Private images need a registry login; `scanner.yaml` has the command.
 - The first scan of a large image can take longer than `C8_SCANNER_TIMEOUT` (30s). The release is then refused, the scan goes on, and the next try is quick. Releases from Git try again by themselves.
 - Trivy needs the internet for its list of vulnerabilities and for images, and up to 4 GB of disk on its node. It looks at the image for the platform of that node.
