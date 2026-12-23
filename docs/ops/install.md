@@ -1,6 +1,6 @@
 # Installing Control 8
 
-Image: `ghcr.io/kazzyapi/control-8:<tag>` (non-root, uid/gid 10001, read-only root filesystem, data in `/var/lib/control8`). One replica only (ARC-014): SQLite on a single volume.
+Image: `ghcr.io/kazzyapi/control-8:<tag>` (for amd64 and arm64, non-root, uid/gid 10001, read-only root filesystem, data in `/var/lib/control8`). One replica only (ARC-014): SQLite on a single volume.
 
 ## Secrets you generate first
 

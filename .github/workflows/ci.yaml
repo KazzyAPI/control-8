@@ -73,6 +73,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - run: docker build -t control8:ci .
+      - name: The image for ARM nodes holds an ARM program (D-183)
+        run: |
+          set -eu
+          docker build --platform linux/arm64 -t control8:arm64 .
+          docker cp "$(docker create --platform linux/arm64 control8:arm64)":/control8 /tmp/control8-arm64
+          file /tmp/control8-arm64 | grep 'ARM aarch64'
       - name: Container is non-root, serves /healthz and the SPA
         run: |
           set -eu
