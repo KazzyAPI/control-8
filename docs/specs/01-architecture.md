@@ -30,23 +30,27 @@
 | Component | Package | Responsibility |
 |---|---|---|
 | `cmd/control8` | main | Load config, open DB, run migrations, start HTTP + background loops |
-| `cmd/devidp` | main (tag `devidp`) | **Dev only** (M17d, DEV-001..006): local mockoidc-based OIDC provider with preset users; never built into the image |
+| `cmd/devidp` | main (tag `devidp`) | *(M17d, not built yet)* **Dev only** (DEV-001..006): local mockoidc-based OIDC provider with preset users; never built into the image |
 | `internal/config` | | Parse `C8_*` env (ConfigMap/Secret `envFrom`), optional `_FILE` variants, `C8_TARGETS`, `C8_TOKENS` |
 | `internal/store` | | SQLite access, embedded SQL migrations |
-| `internal/auth` | | OIDC, sessions, break-glass, static tokens, role + approver-group resolution |
-| `internal/grants` | | Access grants, prod gate `grants.Require`, expiry sweeper, webhook sender (09) |
+| `internal/auth` | | Passwords, static tokens, sessions, who a request comes from |
+| `internal/sso` | | Company sign-in: any OpenID Connect provider, or GitHub (AUTH-001..008, D-180) |
+| `internal/authz` | | Effective role from role bindings (AUTH-020) |
+| `internal/scan` | | Asks the vulnerability scanner about one exact image (D-159); answers the same question with Trivy (D-181) |
 | `internal/policy` | | Pure evaluation of policy rules against a revision |
 | `internal/runtime` | | `Driver` interface (below) and shared types |
 | `internal/runtime/kubernetes` | | Manifest parse/render, SSA apply, prune, teardown, ownership guard, health; per-target shared informers (08) |
 | `internal/runtime/docker` | | *(later)* Compose normalize/render, `docker compose up/down`, Engine SDK reads (04) |
-| `internal/executor` | | Deployment worker: state machine, per-stack lock, grant re-check, calls `Driver`; managed-rollout rollback orchestration |
+| `internal/gitops` | | Downloads and reads the app repository; never writes to it (D-160) |
 | `internal/inventory` | | Consumes `Driver.Watch` changes (debounced per stack), writes `service` rows, drift, health; publishes `stack.updated` |
 | `internal/events` | | Event bus, replay buffer, SSE handler, per-viewer filter (10) |
 | `internal/digest` | | Opt-in registry digest poll for `managed_rollout` stacks (K8S-051) |
 | `internal/parachute` | | *(later)* HTTP client for Parachute, poller, mapping (04) |
 | `internal/redact` | | M17e: central fail-closed redaction for API, SSE, audit, webhooks and logs (13 RED-*) |
 | `internal/audit` | | Append-only audit writer + query |
-| `internal/api` | | REST handlers (JSON) |
+| `internal/api` | | REST handlers and what runs behind them: the deployment worker with rollback (`worker.go`), release checks (`checks.go`), access grants and their expiry (`grants.go`), Git sync (`gitops.go`), webhooks, the event stream |
+| `internal/targets`, `internal/image`, `internal/slug`, `internal/outbound`, `internal/background` | | Small shared parts: configured clusters, image references, the rule for names, the HTTP client for configured addresses, background loops |
+| `internal/style` | | Test only: checks the comment rules of `CLAUDE.md` (D-175) |
 | `internal/web` | | Serves the embedded SPA (`web/dist` via `go:embed`) with SPA fallback and cache headers (UI-005) |
 | `web/` | | React + Vite + TypeScript SPA source; generated API client in `web/src/api/schema.d.ts` |
 
@@ -54,20 +58,20 @@
 
 ```go
 type Driver interface {
-    // Parse + validate + render user input into the stored rendered form. No target I/O.
-    Render(in RevisionInput, ctx RenderContext) (Rendered, []policy.Violation, error)
-    // Pre-write checks against the target (reachability, ownership, dry-run).
-    Precheck(ctx context.Context, s Stack, r Rendered) error
-    // Apply desired state; returns once applied (not once healthy).
-    Apply(ctx context.Context, s Stack, r Rendered) (Output, error)
-    // Health of the applied revision (Kubernetes: 08 criteria; Docker: compose --wait result).
-    Health(ctx context.Context, s Stack, r Rendered) (RolloutStatus, error)
-    // Delete everything not in r's inventory (Kubernetes); no-op for Docker (--remove-orphans).
-    Prune(ctx context.Context, s Stack, r Rendered) error
-    Teardown(ctx context.Context, s Stack) (Output, error)
-    Observe(ctx context.Context, t Target) ([]ObservedService, error) // full list (resync / fallback)
-    // Start watching a target; emits stack IDs whose observed state changed. Kubernetes: shared informers.
-    Watch(ctx context.Context, t Target, changed chan<- string) error
+    // Precheck refuses a plan that cannot be applied, and writes nothing.
+    Precheck(ctx context.Context, p Plan) error
+    // NamespaceExists says whether the cluster already has this namespace.
+    NamespaceExists(ctx context.Context, name string) (bool, error)
+    // Apply writes every object of the plan.
+    Apply(ctx context.Context, p Plan) (output string, err error)
+    // Adopt labels objects that run already, without changing them; adopted is false when none of them exists (D-171).
+    Adopt(ctx context.Context, p Plan) (output string, adopted bool, err error)
+    // Prune deletes the stack's objects that are not in the plan. It never deletes PVCs (D-37).
+    Prune(ctx context.Context, p Plan) (output string, err error)
+    // Teardown deletes everything the stack owns except PVCs, and never the namespace (D-35, D-37).
+    Teardown(ctx context.Context, s Stack) (output string, err error)
+    // Watch observes the target until ctx ends (K8S-060, K8S-061).
+    Watch(ctx context.Context, o WatchOptions) (Cache, error)
 }
 ```
 
@@ -77,8 +81,8 @@ Selected by `stack.runtime`. v1 ships `kubernetes`; `docker` lands in the Docker
 |---|---|
 | ARC-001 | The SPA talks only to the public REST API and SSE stream (UI-001); there are no UI-only endpoints and no business logic in `internal/web`. |
 | ARC-002 | Control 8 MUST NOT import Parachute Go packages or read Parachute's state file. Integration is HTTP + labels only (Docker track). |
-| ARC-003 | Only `internal/runtime/*` drivers mutate targets. Kubernetes: K8S-000. Docker: only `docker compose -p c8-*`. Only `internal/executor` calls mutating driver methods. |
-| ARC-004 | Every prod-gated service method calls `grants.Require(principal, stack)` before any work and once more in the worker (GRT-012). |
+| ARC-003 | Only `internal/runtime/*` drivers mutate targets. Kubernetes: K8S-000. Docker: only `docker compose -p c8-*`. Only the deployment worker (`internal/api/worker.go`) calls mutating driver methods. |
+| ARC-004 | Every prod-gated request passes `enter` in `internal/api/grants.go` (`grants.Require` elsewhere in these docs) before any work, and the worker asks again with `stillAllowed` (GRT-012). |
 | ARC-005 | Every state change publishes its event (EVT-004) after commit; handlers never publish before the DB write succeeds. |
 
 ## Tech stack
@@ -94,7 +98,7 @@ Selected by `stack.runtime`. v1 ships `kubernetes`; `docker` lands in the Docker
 | OIDC | `github.com/coreos/go-oidc/v3`, `golang.org/x/oauth2` |
 | Passwords | `golang.org/x/crypto/argon2` |
 | Live updates | In-process bus + Server-Sent Events (stdlib `net/http` flushing; no library) |
-| Frontend | React 18, Vite, TypeScript (strict), TanStack Query, `react-router`, `openapi-typescript` + `openapi-fetch`, plain CSS (custom properties); Node 22 LTS for builds only |
+| Frontend | React 19, Vite, TypeScript (strict), MUI + Emotion (D-177), TanStack Query, `react-router`, `openapi-typescript` + `openapi-fetch`; Node 22 LTS for builds only |
 | Tests | `testing`, `httptest`, `github.com/oauth2-proxy/mockoidc`, `k8s.io/client-go/dynamic/fake`; build tag `k8s` for tests against a real cluster (kind or k3d); build tag `integration` for Docker-backed tests (later); Vitest + Testing Library and Playwright (+ `@axe-core/playwright`) for the SPA |
 | Logging | `log/slog` JSON |
 
@@ -106,10 +110,13 @@ No other runtime (Go) or frontend (`web/package.json`) dependencies without a de
 |---|---|---|
 | `C8_LISTEN` | `:8000` | HTTP listen address |
 | `C8_DATA_DIR` | `/var/lib/control8` | DB (+ rendered stacks, Docker track) |
-| `C8_PUBLIC_URL` | required | External base URL (OIDC redirect, cookies) |
-| `C8_OIDC_ISSUER`, `C8_OIDC_CLIENT_ID` | unset | OIDC (ConfigMap); login disabled when unset |
+| `C8_PUBLIC_URL` | required | External base URL (OIDC redirect, cookies, audience of pipeline tokens) |
+| `C8_OIDC_ISSUER`, `C8_OIDC_CLIENT_ID` | unset | The sign-in provider (ConfigMap); company sign-in is off when unset |
 | `C8_OIDC_CLIENT_SECRET` | unset | Secret |
 | `C8_OIDC_GROUPS_CLAIM` | `groups` | Claim holding group names |
+| `C8_OIDC_NAME` | `your company account` | What the button on the sign-in page calls the provider |
+| `C8_OIDC_ORGANIZATION` | unset | Whose people may sign in, a list (AUTH-008); required for Google, GitHub and GitLab.com |
+| `C8_OIDC_SCOPES` | by provider | Replaces the scopes that Control 8 picks (AUTH-001) |
 | `C8_BREAKGLASS_HASH` | unset | Secret: argon2id PHC string; break-glass disabled when unset |
 | `C8_BOOTSTRAP_ADMIN_GROUP` | unset | IdP group made `global_admin` on startup if no global admin binding exists (AUTH-021) |
 | `C8_GRANT_MAX` | `4h` | Default max grant duration |
@@ -138,9 +145,15 @@ No other runtime (Go) or frontend (`web/package.json`) dependencies without a de
 | `C8_DISCOVERY_MAX` | `20000` | M19: max discovered workloads per target in the read model (DSC-005) |
 | `C8_DISCOVERY_SYSTEM_NAMESPACES` | `kube-system,kube-public,kube-node-lease` | M19: class `system` namespaces (DSC-006) |
 | `C8_DISCOVERY_EXCLUDE_NAMESPACES` | empty | M19: namespaces not recorded (DSC-006) |
+| `C8_SCANNER_URL`, `C8_SCANNER_TOKEN`, `C8_SCANNER_TIMEOUT` | unset / unset / `30s` | Vulnerability scanner asked before every prod release (14); token in Secret |
+| `C8_GIT_ARCHIVE_URL`, `C8_GIT_WEB_URL`, `C8_GIT_TOKEN`, `C8_GIT_POLL` | unset / unset / unset / `1m` | The repository of the apps, read only (14); token in Secret |
+| `C8_PIPELINE_ISSUER` | `https://token.actions.githubusercontent.com` | Who signs the identity of pipelines (PIPE-001); `off` turns them off |
+| `C8_LOGS_URL` | unset | Link template to an app's logs (LOG-002) |
 | `C8_LOG_LEVEL` | `info` | |
 
-Every secret var (`C8_OIDC_CLIENT_SECRET`, `C8_BREAKGLASS_HASH`, `C8_TOKENS`, `C8_KUBECONFIG_*`, `C8_WEBHOOK_SECRET`, `C8_REGISTRY_AUTH`, `C8_PARACHUTE_TOKEN`) is read from env, or from a file when `<VAR>_FILE` is set (both set → exit 2). Invalid config MUST exit with code 2 and name the variable (value redacted when secret). Nothing in config is editable through the UI/API.
+Every address that Control 8 calls or sends people to must be `https`, without credentials in it. `http` is accepted only for `localhost`, `127.0.0.1`, `::1` and in-cluster hosts (`*.svc`, `*.svc.cluster.local`): what comes back decides who signs in and what reaches production.
+
+Every secret var (`C8_OIDC_CLIENT_SECRET`, `C8_BREAKGLASS_HASH`, `C8_TOKENS`, `C8_KUBECONFIG_*`, `C8_WEBHOOK_SECRET`, `C8_REGISTRY_AUTH`, `C8_SCANNER_TOKEN`, `C8_GIT_TOKEN`, `C8_PARACHUTE_TOKEN`) is read from env, or from a file when `<VAR>_FILE` is set (both set → exit 2). Invalid config MUST exit with code 2 and name the variable (value redacted when secret). Nothing in config is editable through the UI/API.
 
 ## Deployment of Control 8 itself
 
@@ -154,7 +167,7 @@ kind: ConfigMap
 metadata: {name: control8-config, namespace: control8}
 data:
   C8_PUBLIC_URL: https://control8.example.com
-  C8_OIDC_ISSUER: https://authentik.example.com/application/o/control8/
+  C8_OIDC_ISSUER: https://id.example.com/application/o/control8/
   C8_OIDC_CLIENT_ID: control8
   C8_BOOTSTRAP_ADMIN_GROUP: platform-admins
   C8_GRANT_MAX: 4h
@@ -169,7 +182,7 @@ kind: Secret
 metadata: {name: control8-secrets, namespace: control8}
 type: Opaque
 stringData:
-  C8_OIDC_CLIENT_SECRET: "<from Authentik>"
+  C8_OIDC_CLIENT_SECRET: "<from the provider>"
   C8_BREAKGLASS_HASH: "$argon2id$v=19$..."        # optional
   C8_KUBECONFIG_PROD_EU: |
     apiVersion: v1
@@ -190,7 +203,7 @@ spec:
     metadata: {labels: {app: control8}}
     spec:
       serviceAccountName: control8                 # bound by rbac.yaml (K8S-005), used by kube_auth=in_cluster
-      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, runAsNonRoot: true}
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: control8
           image: ghcr.io/kazzyapi/control-8:v0.1.0
@@ -217,9 +230,11 @@ services:
     restart: unless-stopped
     user: "10001:10001"
     read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     env_file: [./control8.env, ./control8.secrets.env]   # same keys as the ConfigMap / Secret above
     volumes: [control8-data:/var/lib/control8]
-    ports: ["${C8_PORT:-8000}:8000"]
+    ports: ["${C8_BIND:-127.0.0.1}:${C8_PORT:-8000}:8000"]
 volumes: {control8-data: {}}
 ```
 

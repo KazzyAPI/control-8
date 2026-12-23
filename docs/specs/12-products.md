@@ -31,7 +31,8 @@ product 1──n environment (name, tier) ──> (target, namespace)      place
 | PRD-043 | Effective tier of a stack = `prod` if its environment **or** namespace **or** target is prod (D-42 extended). An environment can make a placement stricter, never laxer; when tiers differ the UI shows both and the wizard calls it out. |
 | PRD-044 | `stack.environment_id` (nullable: legacy stacks created before M17 have none until migrated). New stacks of a non-`unassigned` product must name an environment; the stack's target and namespace are taken from it (`POST /products/{p}/applications/{app}/stacks {environment, slug?}`; the old namespaced create stays for `unassigned` only). Unique (`asset_id`, `environment_id`). |
 | PRD-045 | Grant scope (target, namespace, product) is equivalent to (product, environment) because of the PRD-040 uniqueness; the API keeps target + namespace (+ `product`) and returns `environment`; the UI shows the environment name. |
-| PRD-046 | Creating an environment, or changing its tier/target/namespace, needs product `admin`; setting or raising tier to `prod` needs typed confirmation of the product slug (`confirm_prod`), lowering a tier needs `global_admin`. Changing placement of an environment with non-`removed` stacks → 409 (create a new environment and deploy there). Audited `environment.create/update/delete`. |
+| PRD-048 | An `operator` may create a **non-prod** environment without naming a namespace: Control 8 records a new one, `<product>-<name>`, refused if Control 8 or the cluster already has it, or if the cluster is prod (D-168). |
+| PRD-046 | Creating an environment in a named namespace or in prod, or changing its tier/target/namespace, needs product `admin`; setting or raising tier to `prod` needs typed confirmation of the product slug (`confirm_prod`), lowering a tier needs `global_admin`. Changing placement of an environment with non-`removed` stacks → 409 (create a new environment and deploy there). Audited `environment.create/update/delete`. |
 
 ## Authorization (M17)
 
@@ -108,7 +109,7 @@ M17 is built as written above; M17c changes the rules below and they win where t
 | ID | Rule |
 |---|---|
 | MEM-001 | **Membership** = holding any product role. M17 product role bindings gain a user subject: `role_binding` has exactly one of `idp_group` / `user_id`; `user_id` bindings are allowed only with a `product_id` (direct membership). Effective product role = highest of the user's group-based and direct product bindings (and `global_admin`). |
-| MEM-002 | Non-members see only the **product directory**: `slug`, `name`, `description`, `owner` (team text), owners' display names, `tags`, and `member: false`. Every other product, application, environment, stack, deployment, grant, finding or migration of that product → 404 (API-005). Built-in `unassigned` is exempt (legacy namespace rules, PRD-021). |
+| MEM-002 | Non-members see nothing (D-166): the product is left out of lists, and it and every application, environment, stack, deployment, grant, finding or migration of it answer 404, exactly as a product that does not exist; a request body that names it gets the same 400 as an unknown one. Members of its approver group see the requests they decide on, and nothing else. Built-in `unassigned` is exempt (legacy namespace rules, PRD-021). |
 | MEM-003 | On stacks of a non-`unassigned` product, namespace bindings grant at most `viewer` (namespace owners still see what runs in their namespace); deploying, teardown, image updates and revisions need product role ≥ `operator` (or `global_admin`). Amends PRD-011. `allowed_products` (PRD-012) still applies. |
 | MEM-004 | **Owners**: `product_owner(product_id, user_id, added_by, added_at)`. The creator is the first owner. Owners have product `admin` implicitly and can: edit product settings incl. `approver_group` (amends PRD-013), manage members (any role up to `admin`) and owners, approve/deny access requests and EA grants. Product `admin`s (non-owners) manage members up to `operator`. |
 | MEM-005 | Product creation: `global_admin`, or members of optional `C8_PRODUCT_CREATOR_GROUP` (default unset = `global_admin` only). `approver_group` is optional (amends PRD-001). `global_admin` may add/remove owners of any product (reassign). |
@@ -125,12 +126,12 @@ M17 is built as written above; M17c changes the rules below and they win where t
 
 | Method | Path | Purpose | Who |
 |---|---|---|---|
-| GET | `/api/v1/products` | Member products in full + directory entries (`member: false`) for the rest | any |
+| GET | `/api/v1/products` | The products the caller has a role on | any |
 | GET | `/api/v1/products/{p}/members` | Direct + group-derived members | product viewer |
 | PUT, DELETE | `/api/v1/products/{p}/members/{user}` | Set role / remove direct membership | owner / product admin (MEM-004) |
 | GET, POST | `/api/v1/products/{p}/owners` | List / add owner `{user}` | product viewer / owner, global_admin |
 | DELETE | `/api/v1/products/{p}/owners/{user}` | Remove owner (409 `last_owner`) | owner, global_admin |
-| POST | `/api/v1/products/{p}/access-requests` | Request membership `{reason, requested_role?}` | any non-member |
+| POST | `/api/v1/products/{p}/access-requests` | Ask for a higher role `{reason, requested_role?}` | viewer |
 | GET | `/api/v1/products/{p}/access-requests` | Open/decided requests | approver set, global_admin |
 | GET | `/api/v1/access-requests/mine` | Caller's requests | any |
 | POST | `/api/v1/access-requests/{id}/approve` | `{granted_role?, note?}` | approver set ≠ requester (MEM-008 fallback: global_admin) |
@@ -138,17 +139,17 @@ M17 is built as written above; M17c changes the rules below and they win where t
 | POST | `/api/v1/access-requests/{id}/cancel` | | requester |
 | GET | `/api/v1/users?q=` | Find users who have logged in (id, display name, email) to add as member/owner | owners, product admins, global_admin |
 
-Directory entries never expose counts, applications or environments.
+There is no directory of products (D-166).
 
 ## Active product context (M18)
 
 | ID | Rule |
 |---|---|
-| CTX-001 | The UI always has one **active product**, carried in the URL: every product-scoped screen lives under `/p/{product}/…` (applications, environments, deployments, grants, findings, migration). The navbar product switcher changes the URL. |
-| CTX-002 | Redirects: after login, or on any route without a product: if the URL names a product the user is a member of → go; else last-used product (per-viewer `localStorage`) if still a member; else the only membership if exactly one; else `/products` ("Choose a product"). A non-member opening `/p/{x}/…` sees the directory entry and "Request access" (no data). |
+| CTX-001 | The UI always has one **active product**, carried in the URL: every product-scoped screen lives under `/p/{product}/…` (applications, environments, deployments, grants, findings, migration). The side menu shows the open product; `/` is where another one is chosen (UI-060, UI-061). |
+| CTX-002 | Replaced by UI-061: `/` always shows the product cards. Before: redirects: after login, or on any route without a product: if the URL names a product the user is a member of → go; else last-used product (per-viewer `localStorage`) if still a member; else the only membership if exactly one; else `/products` ("Choose a product"). A non-member opening `/p/{x}/…` sees the same as for a product that does not exist (D-166). |
 | CTX-003 | Cross-product views (`/all/stacks`, `/all/grants`, `/all/findings`, `/all/audit`) exist only for `global_admin`. |
 | CTX-004 | API: product-scoped paths where they exist (`/products/{p}/…`); existing list endpoints (`/inventory`, `/access-grants`, `/audit`, `/findings`, `/discovery/workloads`) accept `?product=` and the SPA always sends it. No `X-Product` header and no server-side "current product" state: authorization never depends on the selected product, only on membership (MEM-002/003). |
-| CTX-005 | The navbar shows a persistent **"Request prod access"** (EA) action for the active product when the user is a member and the product has prod-tier environments; it opens the grant form with the product's prod-tier environments to choose from. |
+| CTX-005 | Replaced by UI-068: access is requested from the app page, from a refused release or at `/access/request`. Before: the navbar shows a persistent **"Request prod access"** (EA) action for the active product when the user is a member and the product has prod-tier environments; it opens the grant form with the product's prod-tier environments to choose from. |
 
 ## Local multi-user testing (M17d, dev only)
 
@@ -158,7 +159,7 @@ Directory entries never expose counts, applications or environments.
 | DEV-002 | Refuses to start unless `--i-know-this-is-insecure` or `C8_DEVIDP_INSECURE=1` is set, and refuses to bind a non-loopback address. Prints a red "DEV ONLY" banner. |
 | DEV-003 | Users and groups from a JSON file (`dev/devidp.json`, default shipped): `alice` (groups `platform-admins`), `bob` (`developers`), `carol` (`payments-approvers`), `dave` (none). Its `/login` page lists the users as buttons; choosing one queues it in mockoidc and continues the auth-code flow. `GET /dev/login-as?user=<name>` does the same non-interactively for scripts. |
 | DEV-004 | `make dev-idp` starts devidp; `make dev` starts devidp + Control 8 (`go run`, no Docker) with `C8_OIDC_ISSUER` pointing at it, `C8_BOOTSTRAP_ADMIN_GROUP=platform-admins`, a break-glass password `dev` (hash generated at start), data in `./tmp/dev`, and `C8_TARGETS` = the kind cluster if `./tmp/kubeconfig` exists, else `[]`. `scripts/dev-seed.sh` logs in each user via `login-as` (curl cookie jar) and, as alice, creates product `shop` (alice owner), as alice creates `payments` and adds carol as owner (alice then removes herself), so the preset story holds. |
-| DEV-005 | `docs/ops/local-dev.md`: three browser profiles (alice, bob, carol) walkthrough — bob requests access to `shop`, alice approves; bob deploys to dev; bob requests EA for staging, alice approves; carol cannot approve `shop`; dave sees only the directory. |
+| DEV-005 | `docs/ops/local-dev.md`: three browser profiles (alice, bob, carol) walkthrough — alice adds bob to `shop`; bob deploys to dev; bob requests EA for staging, alice approves; carol cannot approve `shop`; dave sees no product. |
 | DEV-006 | `scripts/e2e-multiuser.sh` runs the same story via the API with `login-as` and asserts each step (used in CI with the unit job; no cluster needed except for the deploy steps, which are skipped when no kind kubeconfig exists). |
 
 ## Events (M17)
@@ -176,4 +177,4 @@ Directory entries never expose counts, applications or environments.
 
 ## UI (M18)
 
-See 06 "Products". Breadcrumbs everywhere: **Product › Application › Stack** (stack shown as `namespace @ target`).
+See 06 "Products". No breadcrumbs (D-167): the side menu shows the open product.

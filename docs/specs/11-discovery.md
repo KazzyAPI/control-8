@@ -2,6 +2,8 @@
 
 v1 sees only what Control 8 deployed. From M19 it **picks up everything** in each cluster, read-only: every workload is discovered, classified by who manages it, mapped to a Control 8 namespace (tier, approver group), and checked against policy as **findings**. Ungoverned workloads can be explicitly **adopted** (labels added, spec untouched) or, if a tool owns them, **registered** (no cluster write). Adoption and registration always land in a **product** + application (12); findings roll up per product.
 
+Adoption is built in a smaller form, from the YAML in Git (D-171, [14](14-releases-and-gitops.md#taking-over-what-already-runs)). The discovery screens and findings below are not.
+
 Control 8 cannot stop anyone with their own kubeconfig from creating workloads. Discovery and findings **report**; they never block. Blocking needs an admission policy in the cluster (DSC-060, optional hardening, not built).
 
 ## Discovery (M19)
