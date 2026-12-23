@@ -1,9 +1,13 @@
-// The Control 8 mark: one square, sheared, top edge slid right by three tenths of the side.
-// currentColor, so it follows the surrounding text color.
-export function Mark({ className = 'size-8' }: { className?: string }) {
+import Box from '@mui/material/Box'
+
+/** The name is the mark: the word, and the number as its only accent. */
+export function Mark({ plain }: { plain?: boolean }) {
   return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 100" className={`shrink-0 ${className}`} aria-hidden="true" focusable="false">
-      <path fill="currentColor" d="M30 0 L130 0 L100 100 L0 100 Z" />
-    </svg>
+    <Box component="span" sx={{ fontSize: '1.125rem', fontWeight: 600, letterSpacing: '-0.02em', whiteSpace: 'nowrap' }}>
+      Control{' '}
+      <Box component="span" sx={{ color: plain ? 'inherit' : 'primary.main' }}>
+        8
+      </Box>
+    </Box>
   )
 }

@@ -29,11 +29,13 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent
 PNG = ROOT / "png"
 
-RACK = (20, 26, 33, 255)       # #141A21
-RECORD = (244, 241, 234, 255)  # #F4F1EA
-CHASSIS = (94, 106, 118, 255)  # #5E6A76
-
 HEX = {"rack": "#141A21", "record": "#F4F1EA", "chassis": "#5E6A76"}
+
+Points = list[tuple[float, float]]
+Box = tuple[float, float, float, float]
+Colour = tuple[int, int, int, int]
+
+RACK, RECORD, CHASSIS = ((*bytes.fromhex(color[1:]), 255) for color in HEX.values())
 
 # One square. The top edge slides right by three tenths of the side.
 SIDE = 100.0
@@ -46,7 +48,7 @@ ICON_MARK = 0.54
 ICON_RADIUS = 0.22
 
 
-def unit() -> list[tuple[float, float]]:
+def unit() -> Points:
     s, sh = SIDE, SHEAR
     return [(sh, 0.0), (s + sh, 0.0), (s, s), (0.0, s)]
 
@@ -56,13 +58,13 @@ def aspect() -> float:
     return (x1 - x0) / (y1 - y0)
 
 
-def bounds(poly: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+def bounds(poly: Points) -> Box:
     xs = [p[0] for p in poly]
     ys = [p[1] for p in poly]
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def fit(poly: list[tuple[float, float]], height: float, left: float, mid_y: float) -> list[tuple[float, float]]:
+def fit(poly: Points, height: float, left: float, mid_y: float) -> Points:
     """Scale so the mark is `height` tall, sit its left edge at `left`, and center it on `mid_y`."""
     x0, y0, x1, y1 = bounds(poly)
     scale = height / (y1 - y0)
@@ -70,7 +72,7 @@ def fit(poly: list[tuple[float, float]], height: float, left: float, mid_y: floa
     return [(left + (x - x0) * scale, top + (y - y0) * scale) for x, y in poly]
 
 
-def fit_box(poly: list[tuple[float, float]], box: float, cx: float, cy: float) -> list[tuple[float, float]]:
+def fit_box(poly: Points, box: float, cx: float, cy: float) -> Points:
     """Scale uniformly so the longer side is `box`, and center on `cx, cy`."""
     x0, y0, x1, y1 = bounds(poly)
     scale = box / max(x1 - x0, y1 - y0)
@@ -79,7 +81,7 @@ def fit_box(poly: list[tuple[float, float]], box: float, cx: float, cy: float) -
     return [(left + (x - x0) * scale, top + (y - y0) * scale) for x, y in poly]
 
 
-def path_of(poly: list[tuple[float, float]]) -> str:
+def path_of(poly: Points) -> str:
     x, y = poly[0]
     cmds = [f"M{x:.2f} {y:.2f}"]
     cmds += [f"L{px:.2f} {py:.2f}" for px, py in poly[1:]]
@@ -150,7 +152,7 @@ class Face:
     def advance(self, ch: str) -> int:
         return self.gs[self.glyph(ch)].width
 
-    def layout(self, text: str, cap_px: float) -> tuple[str, float, tuple]:
+    def layout(self, text: str, cap_px: float) -> tuple[str, float, Box]:
         """SVG path and advance. Baseline is y=0, y grows down, capitals occupy y=-cap_px."""
         scale = cap_px / self.cap
         pen = SVGPathPen(self.gs)
@@ -174,7 +176,7 @@ def write(name: str, text: str) -> None:
     print(f"wrote {name}")
 
 
-def paint(poly: list[tuple[float, float]], fg, bg, scale: float) -> Image.Image:
+def paint(poly: Points, fg: Colour, bg: Colour, scale: float) -> Image.Image:
     x0, y0, x1, y1 = bounds(poly)
     ss = 4
     w, h = max(1, round((x1 - x0) * scale)), max(1, round((y1 - y0) * scale))
@@ -211,6 +213,7 @@ def icon_svg(shape: str) -> str:
 
 
 def main() -> None:
+    """Writes the mark, the lockup, the stacked lockup (the name centered under the mark), the icons and their previews."""
     medium_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/c8-brand-fonts/IBMPlexSans-Medium.ttf")
     regular_path = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/tmp/c8-brand-fonts/IBMPlexSans-Regular.ttf")
     if not medium_path.exists():
@@ -223,11 +226,11 @@ def main() -> None:
     shifted = [(x - x0, y - y0) for x, y in raw]
     write("mark.svg", svg(f'  <path fill="currentColor" d="{path_of(shifted)}"/>', x1 - x0, y1 - y0, name))
 
-    def lockup(cap: float):
+    def lockup(cap: float) -> tuple[str, Points, Box, float]:
+        """The mark and then the name, both in the cap box y=-cap..0."""
         text, _width, tb = face.layout(name, cap)
         height = cap * MARK_OVER_CAP
         gap = cap * GAP_OVER_CAP
-        # Cap box is y=-cap..0. The mark shares it, then the name.
         poly = fit(unit(), height, 0, -cap / 2)
         shift = max(p[0] for p in poly) + gap
         return text, poly, tb, shift
@@ -246,7 +249,6 @@ def main() -> None:
     )
     write("lockup.svg", svg(body, vw, vh, name))
 
-    # Stacked. The mark leads, the name sits under it, both centered.
     name_cap = 64.0
     word, word_w, nb = face.layout(name, name_cap)
     mark_w = word_w * 0.52
@@ -291,7 +293,7 @@ def main() -> None:
     sentence = ImageFont.truetype(str(reg_path), 22 * SS)
     label = ImageFont.truetype(str(reg_path), 15 * SS)
 
-    def draw_lockup(cap_px: float, x: float, baseline: float, color) -> float:
+    def draw_lockup(cap_px: float, x: float, baseline: float, color: Colour) -> float:
         em = cap_px * face.upem / face.cap
         font = ImageFont.truetype(str(medium_path), em)
         height = cap_px * MARK_OVER_CAP

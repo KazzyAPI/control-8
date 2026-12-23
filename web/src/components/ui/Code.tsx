@@ -1,25 +1,64 @@
-// Text output as code (UI-003: lines are React text; nothing is interpreted). Both views are bounded and scroll inside.
+import Box from '@mui/material/Box'
+import Button from '@mui/material/Button'
+import Stack from '@mui/material/Stack'
+import type { ReactNode } from 'react'
+import { foldDiff, type DiffLine } from '../../domain/diff'
+import { Icon } from './Icon'
+import { useToast } from './Toast'
 
-// daisyUI `mockup-code`.
-export function MockCode({ text, label, prefix, maxHeight = '22rem' }: { text: string; label: string; prefix?: string; maxHeight?: string }) {
-  const lines = text.split('\n')
+/** Text as it is, in a frame that scrolls. It is shown as text and never interpreted (UI-003). */
+export const CodeBlock = ({ label, maxHeight = '22rem', children }: { label: string; maxHeight?: string; children: ReactNode }) => (
+  <Box
+    component="pre"
+    tabIndex={0}
+    role="region"
+    aria-label={label}
+    sx={{ m: 0, p: 1.5, maxHeight, overflow: 'auto', borderRadius: 1, border: 1, borderColor: 'divider', bgcolor: 'background.default' }}
+  >
+    {children}
+  </Box>
+)
+
+/** Text to copy. Browsers only allow the button over https or on this computer. */
+export function CopyBlock({ label, text }: { label: string; text: string }) {
+  const { toast } = useToast()
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast('Copied')
+    } catch {
+      toast('This browser blocked copying. Select the text instead.', 'error')
+    }
+  }
   return (
-    <div className="mockup-code w-full overflow-auto text-sm" style={{ maxHeight }} tabIndex={0} role="region" aria-label={label}>
-      {lines.map((l, i) => <pre key={i} data-prefix={prefix ?? String(i + 1)}><code>{l}</code></pre>)}
-    </div>
+    <Stack spacing={1} sx={{ minWidth: 0, alignItems: 'flex-start', '& pre': { alignSelf: 'stretch' } }}>
+      <CodeBlock label={label}>{text}</CodeBlock>
+      <Button startIcon={<Icon name="copy" />} aria-label={`Copy ${label}`} onClick={() => void copy()}>
+        Copy
+      </Button>
+    </Stack>
   )
 }
 
-// Two manifests compared with the daisyUI `diff` wipe. The aspect ratio is derived from the longer text so the panel fits its content,
-// capped (max-h) so a huge manifest scrolls inside each pane rather than growing the page.
-export function DiffView({ a, b, an, bn }: { a: string; b: string; an: number; bn: number }) {
-  if (a === b) return <p className="text-sm">No changes between revision {an} and revision {bn}.</p>
-  const rows = Math.min(Math.max(a.split('\n').length, b.split('\n').length, 4), 24)
-  const pane = (t: string) => <div className="bg-base-200 text-base-content p-4 overflow-auto h-full"><pre className="text-sm font-mono">{t}</pre></div>
-  return <>
-    <p className="text-sm text-base-content/75">Drag the handle to wipe between revision {an} (left) and revision {bn} (right).</p>
-    <figure className="diff w-full rounded-box border border-base-300" style={{ height: `${rows * 1.4 + 2.5}rem`, maxHeight: '32rem' }} role="group" aria-label={`Manifest diff, revision ${an} against revision ${bn}`}>
-      <div className="diff-item-1">{pane(a)}</div><div className="diff-item-2">{pane(b)}</div><div className="diff-resizer" />
-    </figure>
-  </>
+const MARKS: Record<DiffLine['mark'], { color?: string; bgcolor?: string }> = {
+  '+': { color: 'var(--mui-palette-Alert-successColor)', bgcolor: 'var(--mui-palette-Alert-successStandardBg)' },
+  '-': { color: 'var(--mui-palette-Alert-errorColor)', bgcolor: 'var(--mui-palette-Alert-errorStandardBg)' },
+  '~': { color: 'var(--mui-palette-Alert-warningColor)', bgcolor: 'var(--mui-palette-Alert-warningStandardBg)' },
+  '…': { color: 'text.secondary' },
+  ' ': {},
+}
+
+/** The changed lines of a unified diff with a little around them. The signs say what the colours do (UI-032). */
+export function DiffView({ label, diff }: { label: string; diff: string }) {
+  const lines = foldDiff(diff)
+  if (!lines.length) return <Box>Nothing changed.</Box>
+  return (
+    <CodeBlock label={label}>
+      {lines.map(({ mark, text }, index) => (
+        <Box component="span" key={index} sx={{ display: 'block', minWidth: 'max-content', ...MARKS[mark] }}>
+          {mark} {text}
+        </Box>
+      ))}
+    </CodeBlock>
+  )
 }

@@ -21,6 +21,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sign-in": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description How people sign in here. Works without a session, because the login page needs it (AUTH-009) */
+        get: operations["getSignInOptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me": {
         parameters: {
             query?: never;
@@ -355,6 +372,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/deployments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description The newest deployment of every stack the caller can see, and older ones that still wait for approval, newest first (API-010). */
+        get: operations["listCurrentDeployments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/deployments/{id}": {
         parameters: {
             query?: never;
@@ -526,6 +560,23 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["revokeAccessGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/gitops": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Last sync of the application repository (D-160), limited to products the caller can see */
+        get: operations["getGitops"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -723,6 +774,26 @@ export interface paths {
         patch: operations["updateApplication"];
         trace?: never;
     };
+    "/products/{product}/applications/{app}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product: components["parameters"]["product"];
+                app: components["schemas"]["Slug"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description D-152: approve this application for production. Idempotent. Operator. Reason required. */
+        post: operations["promoteApplication"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/products/{product}/applications/{app}/stacks": {
         parameters: {
             query?: never;
@@ -736,6 +807,28 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["placeApplication"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/products/{product}/applications/{app}/environments/{env}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product: components["parameters"]["product"];
+                app: components["schemas"]["Slug"];
+                env: components["schemas"]["Slug"];
+            };
+            cookie?: never;
+        };
+        /** @description GIT-021: where the newest version stands. Viewer, or a pipeline listed in app.yaml. */
+        get: operations["getRelease"];
+        /** @description GIT-021, PIPE-001: release a version of an app whose YAML leaves the image tag out. Operator, or a GitHub Actions identity token (Bearer) of a pipeline listed in app.yaml. Goes the same way as a merge. Codes: access_level, version_in_git, not_in_git, invalid_version, unknown_environment, git_not_read, app_yaml_invalid. */
+        put: operations["releaseVersion"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1439,113 +1532,204 @@ export interface components {
             type: string;
             title: string;
             status: number;
-            detail?: string;
+            detail: string;
             code: string;
             violations?: components["schemas"]["Violation"][];
             /** @description grant_required only */
             scope?: {
-                target?: string;
-                namespace?: string;
+                target: string;
+                namespace: string;
                 /** @description M17 */
-                product?: string;
+                product: string;
                 /** @description M17 */
-                environment?: string | null;
+                environment: string | null;
             };
-            /** @description grant_required (M17c, GRT-030) */
-            approvers?: {
-                owners?: string[];
-                group?: string | null;
-            };
+            /** @description grant_required (M17c, GRT-030): the names of the owners, and the approver group */
+            approvers?: string[];
             /** @description grant_required: caller's requested/approved grant, if any */
             pending_grant?: {
-                id?: string;
-                status?: string;
-            } | null;
-            /** @description grant_required / not_a_member: where to request access */
-            request_url?: string | null;
+                id: string;
+                status: string;
+            };
+            /** @description grant_required: where to request access */
+            request_url?: string;
+            /** @description image_vulnerable, image_not_pinned, scan_unavailable: how far the release checks got */
+            checks?: components["schemas"]["ReleaseCheck"][];
+            /** @description git_managed: folder in the application repository */
+            path?: string;
+            /** @description git_managed: that folder on the Git host */
+            url?: string;
+        };
+        /** @description One automatic prod release check (D-158) */
+        ReleaseCheck: {
+            /** @enum {string} */
+            name: "policy" | "pinned" | "scan" | "rollback";
+            /** @enum {string} */
+            status: "passed" | "failed" | "exception" | "skipped";
+            detail: string;
+            images?: {
+                image: string;
+                critical: number;
+                high: number;
+                medium: number;
+                low: number;
+                unknown: number;
+                /** @description Findings at or above block_severity */
+                blocking: number;
+            }[];
+        };
+        /**
+         * @description approval = grant and a second person; automatic = a prod release runs when every check passes
+         * @enum {string}
+         */
+        ReleaseMode: "approval" | "automatic";
+        Release: {
+            environment: string;
+            version: string | null;
+            revision: number | null;
+            /** @enum {string|null} */
+            status: "synced" | "waiting" | "blocked" | "locked" | "failed" | "held" | null;
+            message: string | null;
+            deployment_id: string | null;
+            deployment_status: string | null;
+        };
+        /** @description Set while Git owns the stack */
+        GitState: {
+            path: string | null;
+            revision: number | null;
+            /**
+             * @description locked: prod, and accessLevel in app.yaml is not prod (GIT-020)
+             * @enum {string|null}
+             */
+            status: "synced" | "waiting" | "blocked" | "locked" | "failed" | "held" | null;
+            message: string | null;
+            /** @description GIT-021: the released version; empty = none yet; null = the tag in the YAML decides */
+            version: string | null;
+        };
+        GitStatus: {
+            enabled: boolean;
+            web_url: string | null;
+            /** @description Last commit read, also when it holds no app yet */
+            commit: string | null;
+            synced_at: string | null;
+            /** @description Why the repository could not be read; everything stays as it was */
+            error: string | null;
+            items: {
+                product: string;
+                application: string;
+                path: string;
+                error: string | null;
+                environments: {
+                    environment: string;
+                    environment_tier: components["schemas"]["EnvironmentTier"];
+                    namespace: string;
+                    stack: string;
+                    revision: number | null;
+                    /** @enum {string|null} */
+                    status: "synced" | "waiting" | "blocked" | "locked" | "failed" | "held" | null;
+                    message: string | null;
+                }[];
+            }[];
         };
         Violation: {
             rule: string;
-            /** @description Kind/name or compose service */
-            service?: string | null;
+            /** @description Kind/name */
+            service?: string;
             message: string;
         };
+        SignInOptions: {
+            /** @description What people sign in with, for example Google (C8_OIDC_NAME); null when company sign-in is not set up */
+            provider: string | null;
+            /** @description The address to register at the provider */
+            callback_url: string;
+            /** @description Whether there is an emergency password */
+            break_glass: boolean;
+            /** @description For a global admin: why nobody can sign in with the provider now. Null for everybody else */
+            problem: string | null;
+        };
         Principal: {
-            id?: string;
-            display_name?: string;
+            id: string;
+            display_name: string;
             /** @enum {string} */
-            auth_method?: "oidc" | "break_glass" | "token";
-            global_admin?: boolean;
+            auth_method: "oidc" | "break_glass" | "token";
+            global_admin: boolean;
+            /** @description How the sign-in provider knows the caller; `owner_sub` in C8_TOKENS. Null for break-glass and tokens */
+            subject: string | null;
             /** @description Cookie sessions only; send as X-CSRF-Token on mutations */
-            csrf_token?: string | null;
+            csrf_token: string | null;
             /** @description Namespace slugs whose approver_group the user is in (fallback for unassigned apps since M17) */
-            approver_for?: string[];
+            approver_for: string[];
             /** @description M17: product slugs whose approver_group the user is in; M17c: products where the user is in the approver set (owner or group) */
-            approver_for_products?: string[];
+            approver_for_products: string[];
             /** @description M17c */
-            memberships?: {
-                product?: string;
-                role?: components["schemas"]["Role"];
+            memberships: {
+                product: string;
+                role: components["schemas"]["Role"];
                 /** @enum {string} */
-                via?: "user" | "group" | "owner";
+                via: "user" | "group" | "owner";
             }[];
             /** @description M17c */
-            owner_of?: string[];
+            owner_of: string[];
             /** @description M17c */
-            pending_requests?: {
-                access?: components["schemas"]["AccessRequest"][];
-                grants?: components["schemas"]["AccessGrant"][];
+            pending_requests: {
+                access: components["schemas"]["AccessRequest"][];
+                grants: components["schemas"]["AccessGrant"][];
             };
             /** @description M17c */
-            approval_queue_count?: number;
-            namespaces?: {
-                slug?: string;
-                role?: components["schemas"]["Role"];
+            approval_queue_count: number;
+            /**
+             * Format: date-time
+             * @description For a global admin: when the break-glass session that is open now ends at the latest (AUTH-014). Null for everybody else, and when there is none
+             */
+            break_glass_until: string | null;
+            namespaces: {
+                slug: string;
+                role: components["schemas"]["Role"];
             }[];
-            active_grants?: components["schemas"]["AccessGrant"][];
+            active_grants: components["schemas"]["AccessGrant"][];
         };
         Target: {
-            id?: string;
+            id: string;
             name: components["schemas"]["Slug"];
             kind: components["schemas"]["Runtime"];
             environment_tier: components["schemas"]["EnvironmentTier"];
             /** @enum {string|null} */
-            kube_auth?: "in_cluster" | "kubeconfig" | null;
+            kube_auth: "in_cluster" | "kubeconfig" | null;
             /** @description Name of the Secret-injected env var; content never returned */
-            kubeconfig_env?: string | null;
+            kubeconfig_env: string | null;
             /** @description Path of a mounted file; content never returned */
-            kubeconfig_path?: string | null;
-            kube_context?: string | null;
-            server_version?: string | null;
-            reachable?: boolean;
+            kubeconfig_path: string | null;
+            kube_context: string | null;
+            server_version: string | null;
+            reachable: boolean;
             /** @enum {string} */
-            sync?: "syncing" | "watching" | "polling" | "down";
+            sync: "syncing" | "watching" | "polling" | "down";
             /** @description M19 */
             discovery?: components["schemas"]["DiscoveryStatus"] | null;
-            last_error?: string | null;
+            last_error: string | null;
             /** Format: date-time */
-            last_seen_at?: string | null;
+            last_seen_at: string | null;
             /** @description docker track only */
             parachute?: {
-                configured?: boolean;
-                reachable?: boolean;
-                armed?: boolean | null;
-                polled_at?: string | null;
+                configured: boolean;
+                reachable: boolean;
+                armed: boolean | null;
+                polled_at: string | null;
             } | null;
         };
         TargetList: {
-            items?: components["schemas"]["Target"][];
+            items: components["schemas"]["Target"][];
         };
         Namespace: {
-            id?: string;
-            slug?: components["schemas"]["Slug"];
-            display_name?: string;
-            environment_tier?: components["schemas"]["EnvironmentTier"];
+            id: string;
+            slug: components["schemas"]["Slug"];
+            display_name: string;
+            environment_tier: components["schemas"]["EnvironmentTier"];
             /** @description OIDC group of the owning product; its members approve grants */
-            approver_group?: string | null;
-            description?: string | null;
+            approver_group: string | null;
+            description: string | null;
             /** Format: date-time */
-            created_at?: string;
+            created_at: string;
         };
         /** @description approver_group required when environment_tier=prod */
         NamespaceCreate: {
@@ -1564,39 +1748,45 @@ export interface components {
             approver_group?: string;
         };
         NamespaceList: {
-            items?: components["schemas"]["Namespace"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["Namespace"][];
+            next_cursor: string | null;
         };
         Asset: {
-            id?: string;
-            namespace?: string;
-            slug?: components["schemas"]["Slug"];
-            name?: string;
-            description?: string | null;
-            owner?: string | null;
-            image_repo?: string | null;
+            id: string;
+            /** @description Its home when it is from before products, otherwise null (PRD-002) */
+            namespace: string | null;
+            slug: components["schemas"]["Slug"];
+            name: string;
+            description: string | null;
+            owner: string | null;
+            image_repo: string | null;
             /**
              * @description flux/helm/operator/external from M17 (register-only)
              * @enum {string}
              */
-            managed_by?: "control8" | "argo" | "flux" | "helm" | "operator" | "external";
-            external_url?: string | null;
+            managed_by: "control8" | "argo" | "flux" | "helm" | "operator" | "external";
+            external_url: string | null;
             /** @description M17 */
-            product?: string;
+            product: string;
             /** @description M17: tool reference (DSC-051) */
-            external_ref?: string | null;
+            external_ref: string | null;
+            /** @description GIT-020: accessLevel is prod in app.yaml. While false, an app from Git is refused in prod. For other apps it is a note (D-152). */
+            prod_promoted: boolean;
+            /** @description Folder in the application repository while Git owns this app; edits are 409 git_managed */
+            git_path: string | null;
         };
         AssetCreate: {
             slug: components["schemas"]["Slug"];
             name: string;
             description?: string;
             owner?: string;
+            /** @description Image name only, no tag (D-154). Immutable once set. */
             image_repo?: string;
             /**
              * @default control8
              * @enum {string}
              */
-            managed_by: "control8" | "argo" | "flux" | "helm" | "operator" | "external";
+            managed_by?: "control8" | "argo" | "flux" | "helm" | "operator" | "external";
             /** Format: uri */
             external_url?: string;
             /** @description M17; default unassigned on the legacy namespaced route */
@@ -1607,6 +1797,7 @@ export interface components {
             name?: string;
             description?: string;
             owner?: string;
+            /** @description Image name only, no tag (D-154). A different name is refused once set. */
             image_repo?: string;
             /** Format: uri */
             external_url?: string;
@@ -1615,8 +1806,8 @@ export interface components {
             product?: string;
         };
         AssetList: {
-            items?: components["schemas"]["Asset"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["Asset"][];
+            next_cursor: string | null;
         };
         StackCreate: {
             slug: components["schemas"]["Slug"];
@@ -1627,73 +1818,79 @@ export interface components {
         };
         Stack: {
             id: string;
-            namespace?: string;
+            namespace: string;
             /** @description M17 */
-            product?: string | null;
+            product: string;
             /** @description M17; = asset */
-            application?: string | null;
+            application: string;
             /** @description M17; null for legacy stacks */
-            environment?: string | null;
+            environment: string | null;
             slug: string;
-            asset?: string;
-            target?: string;
+            asset: string;
+            target: string;
             runtime: components["schemas"]["Runtime"];
             environment_tier: components["schemas"]["EnvironmentTier"];
-            k8s_namespace?: string | null;
+            k8s_namespace: string | null;
             /** @description docker only */
             compose_project?: string | null;
             /** @enum {string} */
             state: "draft" | "active" | "failed" | "removed";
             safety_profile: components["schemas"]["SafetyProfile"] | null;
-            desired_revision?: number | null;
+            desired_revision: number | null;
             /** @enum {string} */
-            health?: "healthy" | "progressing" | "degraded" | "drifted" | "frozen" | "unknown";
-            rollout_frozen?: boolean;
-            drift?: components["schemas"]["DriftItem"][];
+            health: "healthy" | "progressing" | "degraded" | "drifted" | "frozen" | "unknown";
+            rollout_frozen: boolean;
+            drift: components["schemas"]["DriftItem"][];
             /** @description Last informer recompute; stale while health is unknown (K8S-065) */
-            observed_at?: string | null;
-            digest_status?: {
-                checked_at?: string | null;
-                error?: string | null;
-                updates?: {
-                    workload?: string;
-                    container?: string;
-                    current?: string | null;
-                    available?: string;
+            observed_at: string | null;
+            digest_status: {
+                /** Format: date-time */
+                checked_at: string;
+                error: string | null;
+                updates: {
+                    workload: string;
+                    container: string;
+                    current: string | null;
+                    available: string;
                 }[];
             } | null;
             /** @description docker only */
             parachute?: components["schemas"]["StackParachute"] | null;
-            services?: components["schemas"]["Service"][];
+            services: components["schemas"]["Service"][];
+            /** @description null off prod */
+            release_mode: components["schemas"]["ReleaseMode"] | null;
+            git: components["schemas"]["GitState"] | null;
+            /** @description Where to read its logs (C8_LOGS_URL, D-172) */
+            logs_url: string | null;
         };
         StackList: {
-            items?: components["schemas"]["Stack"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["Stack"][];
+            next_cursor: string | null;
         };
         DriftItem: {
             /** @enum {string} */
             kind: "service_missing" | "service_extra" | "image_mismatch" | "label_mismatch" | "parachute_drift";
-            service?: string | null;
-            expected?: string | null;
-            actual?: string | null;
+            service: string;
+            expected: string | null;
+            actual: string | null;
             message: string;
         };
         Service: {
             /** @description Kind/name on kubernetes */
-            name?: string;
-            kind?: string | null;
-            desired_replicas?: number;
-            ready_replicas?: number;
+            name: string;
+            kind: string;
+            desired_replicas: number;
+            ready_replicas: number;
             /** @enum {string} */
-            state?: "running" | "progressing" | "degraded" | "restarting" | "exited" | "missing";
+            state: "running" | "progressing" | "degraded" | "restarting" | "exited" | "missing";
             /** @enum {string} */
-            health?: "healthy" | "unhealthy" | "starting" | "none";
-            image_ref?: string | null;
-            image_id?: string | null;
-            is_database?: boolean;
-            containers?: {
-                name?: string;
-                image?: string;
+            health: "healthy" | "unhealthy" | "starting" | "none";
+            image_ref: string | null;
+            image_id: string | null;
+            is_database: boolean;
+            containers: {
+                name: string;
+                image: string;
             }[];
             /** @description docker only */
             parachute?: components["schemas"]["ServiceParachute"] | null;
@@ -1724,8 +1921,12 @@ export interface components {
                 snapshot?: string;
                 containers?: string[];
             }[];
-            last_backup?: Record<string, never> | null;
-            last_restore_verification?: Record<string, never> | null;
+            last_backup?: {
+                [key: string]: unknown;
+            } | null;
+            last_restore_verification?: {
+                [key: string]: unknown;
+            } | null;
         };
         SecretRef: {
             name: string;
@@ -1751,7 +1952,7 @@ export interface components {
              * @description managed_rollout only
              * @default false
              */
-            digest_poll: boolean;
+            digest_poll?: boolean;
             database_services?: string[];
             /** @description docker track: Compose YAML */
             compose?: string;
@@ -1760,7 +1961,7 @@ export interface components {
              * @default stop
              * @enum {string}
              */
-            backup_mode: "stop" | "live" | "none";
+            backup_mode?: "stop" | "live" | "none";
             /** @description docker track */
             env?: {
                 [key: string]: string;
@@ -1775,42 +1976,48 @@ export interface components {
             };
         };
         Revision: {
-            id?: string;
-            number?: number;
-            runtime?: components["schemas"]["Runtime"];
-            safety_profile?: components["schemas"]["SafetyProfile"];
+            id: string;
+            number: number;
+            runtime: components["schemas"]["Runtime"];
+            safety_profile: components["schemas"]["SafetyProfile"];
             /**
              * @description adoption from M21
              * @enum {string}
              */
-            origin?: "user" | "image_update" | "adoption";
-            base_revision?: number | null;
+            origin: "user" | "image_update" | "git" | "adoption";
+            git_commit: string | null;
+            /** @description Hidden fields that differ from the base revision; names only (RED-008) */
+            hidden_changed?: string[];
+            base_revision: number | null;
+            /** @description Sensitive values read __C8_HIDDEN__ (RED-009) */
             manifests_input?: string | null;
             compose_input?: string | null;
-            /** @description Object list (kubernetes) or compose JSON (docker) */
-            rendered?: unknown;
-            inventory?: {
-                group?: string;
-                kind?: string;
-                name?: string;
+            /** @description The objects as they are applied */
+            rendered?: {
+                [key: string]: unknown;
             }[];
-            rollout_timeout_seconds?: number | null;
-            digest_poll?: boolean;
-            database_services?: string[];
-            policy_result?: components["schemas"]["PolicyResult"];
-            created_by?: string;
+            inventory: {
+                group: string;
+                kind: string;
+                name: string;
+            }[];
+            rollout_timeout_seconds: number;
+            digest_poll: boolean;
+            database_services: string[];
+            policy_result: components["schemas"]["PolicyResult"];
+            created_by: string;
             /** Format: date-time */
-            created_at?: string;
+            created_at: string;
         };
         RevisionList: {
-            items?: components["schemas"]["Revision"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["Revision"][];
+            next_cursor: string | null;
         };
         PolicyResult: {
-            allowed?: boolean;
-            requires_approval?: boolean;
-            violations?: components["schemas"]["Violation"][];
-            approval_reasons?: string[];
+            allowed: boolean;
+            requires_approval: boolean;
+            violations: components["schemas"]["Violation"][];
+            approval_reasons: string[];
         };
         DeploymentCreate: {
             revision: number;
@@ -1821,7 +2028,9 @@ export interface components {
              * @description docker as_is only
              * @default false
              */
-            repull: boolean;
+            repull?: boolean;
+            /** @description Why known vulnerabilities are acceptable; the deployment then waits for a second person */
+            scan_exception?: string;
             /** @description M17e: deploy exactly this stored plan; 409 plan_stale if live state changed (PLN-005) */
             plan?: string;
         };
@@ -1832,58 +2041,70 @@ export interface components {
             /** @description Same repository; new tag and/or @sha256 digest */
             image: string;
             reason: string;
+            /** @description As on DeploymentCreate */
+            scan_exception?: string;
             confirm_environment_tier: components["schemas"]["EnvironmentTier"];
         };
         RolloutStatus: {
             /** @enum {string} */
-            state?: "pending" | "waiting" | "rolling_back" | "done";
+            state: "pending" | "waiting" | "rolling_back" | "done";
             /** @enum {string|null} */
-            result?: "healthy" | "failed" | "rolled_back" | "rollback_failed" | null;
-            timeout_seconds?: number;
-            rolled_back_to?: number | null;
-            workloads?: {
-                kind?: string;
-                name?: string;
-                desired?: number;
-                updated?: number;
-                ready?: number;
-                available?: number;
-                reason?: string | null;
+            result: "healthy" | "failed" | "rolled_back" | "rollback_failed" | null;
+            timeout_seconds: number;
+            rolled_back_to: number | null;
+            workloads: {
+                kind: string;
+                name: string;
+                desired: number;
+                updated: number;
+                ready: number;
+                available: number;
+                /** @description Empty while nothing is wrong */
+                reason: string;
             }[];
         };
         Deployment: {
             id: string;
-            namespace?: string;
-            stack?: string;
+            namespace: string;
+            stack: string;
             /**
              * @description adopt/release from M21
              * @enum {string}
              */
             action: "apply" | "teardown" | "adopt" | "release";
             /** @description M17 */
-            product?: string | null;
+            product: string;
+            /** @description Slug of the app */
+            application: string;
             /** @description M17 */
-            environment?: string | null;
+            environment: string | null;
             /** @enum {string} */
-            trigger?: "manual" | "image_update" | "digest_poll";
-            revision?: number | null;
+            trigger: "manual" | "image_update" | "digest_poll" | "git" | "pipeline";
+            /** @description automatic = ran on checks, without a grant */
+            release_mode: components["schemas"]["ReleaseMode"] | null;
+            checks: components["schemas"]["ReleaseCheck"][] | null;
+            scan_exception: string | null;
+            revision: number | null;
             runtime: components["schemas"]["Runtime"];
             safety_profile: components["schemas"]["SafetyProfile"] | null;
             environment_tier: components["schemas"]["EnvironmentTier"];
             /** @enum {string} */
             status: "pending_approval" | "queued" | "running" | "succeeded" | "failed" | "rejected" | "cancelled";
-            requested_by?: string;
-            approved_by?: string | null;
-            grant_id?: string | null;
+            requested_by: string;
+            /** @description Display name of the person or token */
+            requested_by_name: string | null;
+            approved_by: string | null;
+            approved_by_name: string | null;
+            grant_id: string | null;
             /** @enum {string|null} */
-            grant_bypass?: "break_glass" | null;
-            reason?: string | null;
-            rollout?: components["schemas"]["RolloutStatus"] | null;
+            grant_bypass: "break_glass" | null;
+            reason: string | null;
+            rollout: components["schemas"]["RolloutStatus"] | null;
             /** Format: date-time */
-            started_at?: string | null;
+            started_at: string | null;
             /** Format: date-time */
-            finished_at?: string | null;
-            error?: string | null;
+            finished_at: string | null;
+            error: string | null;
             output?: string | null;
             /** @description M17e */
             plan?: string | null;
@@ -1891,13 +2112,13 @@ export interface components {
             steps?: components["schemas"]["DeploymentStep"][];
             /** @description M17e */
             steps_summary?: {
-                current?: string | null;
-                first_failure?: string | null;
+                current: string | null;
+                first_failure: string | null;
             } | null;
         };
         DeploymentList: {
-            items?: components["schemas"]["Deployment"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["Deployment"][];
+            next_cursor: string | null;
         };
         AccessGrantCreate: {
             target: components["schemas"]["Slug"];
@@ -1916,39 +2137,43 @@ export interface components {
         };
         AccessGrant: {
             /** @description M17c: no approver other than the requester; global_admin decides */
-            fallback_required?: boolean;
+            fallback_required: boolean;
             /** @description M17; legacy grants = unassigned */
-            product?: string;
+            product: string;
             /** @description M17 */
-            environment?: string | null;
-            id?: string;
-            requester?: string;
-            target?: string;
-            namespace?: string;
-            environment_tier?: components["schemas"]["EnvironmentTier"];
-            reason?: string;
-            ticket_ref?: string | null;
-            duration_minutes?: number;
-            status?: components["schemas"]["GrantStatus"];
+            environment: string | null;
+            id: string;
+            requester: string;
+            /** @description Display name */
+            requester_name: string | null;
+            /** @description Display name */
+            approver_name: string | null;
+            target: string;
+            namespace: string;
+            environment_tier: components["schemas"]["EnvironmentTier"];
+            reason: string;
+            ticket_ref: string | null;
+            duration_minutes: number;
+            status: components["schemas"]["GrantStatus"];
             /** Format: date-time */
-            starts_at?: string | null;
+            starts_at: string | null;
             /** Format: date-time */
-            expires_at?: string | null;
-            approver_group?: string;
-            approver?: string | null;
+            expires_at: string | null;
+            approver_group: string;
+            approver: string | null;
             /** Format: date-time */
-            decided_at?: string | null;
-            decision_note?: string | null;
-            revoked_by?: string | null;
+            decided_at: string | null;
+            decision_note: string | null;
+            revoked_by: string | null;
             /** Format: date-time */
-            revoked_at?: string | null;
-            revoke_reason?: string | null;
+            revoked_at: string | null;
+            revoke_reason: string | null;
             /** Format: date-time */
-            created_at?: string;
+            created_at: string;
         };
         AccessGrantList: {
-            items?: components["schemas"]["AccessGrant"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["AccessGrant"][];
+            next_cursor: string | null;
         };
         CycleJob: {
             id?: string;
@@ -1956,10 +2181,12 @@ export interface components {
             status?: "running" | "succeeded" | "failed" | "conflict";
             started_at?: string;
             finished_at?: string | null;
-            result?: Record<string, never> | null;
+            result?: {
+                [key: string]: unknown;
+            } | null;
             error?: string | null;
         };
-        PolicyRules: {
+        PolicyRulesInput: {
             /** @description Prefixes like ghcr.io/acme/; empty = any */
             allowed_registries?: string[];
             /** @description Names or prefix* globs; empty = any except kube-* and default */
@@ -1972,19 +2199,29 @@ export interface components {
             allow_privileged?: boolean;
             /** @description M17: products allowed to place apps in this namespace; empty = any */
             allowed_products?: string[];
+            /**
+             * @description POL-R17: scan findings at or above this block a prod release
+             * @default any
+             * @enum {string}
+             */
+            block_severity?: "any" | "low" | "medium" | "high" | "critical";
         };
+        /** @description The rules of an answer are complete */
+        PolicyRules: WithRequired<components["schemas"]["PolicyRulesInput"], "allowed_registries" | "allowed_k8s_namespaces" | "required_labels" | "protected_db_approval" | "allowed_safety_profiles" | "allowed_bind_prefixes" | "allow_privileged" | "allowed_products" | "block_severity">;
         RoleBinding: {
-            id?: string;
-            idp_group?: string;
-            namespace?: string | null;
+            id: string;
+            idp_group: string;
+            namespace: string | null;
             /** @description M17; at most one of namespace/product */
-            product?: string | null;
+            product: string | null;
             /** @description M17c: direct product membership (exactly one of idp_group/user) */
-            user?: string | null;
-            role?: components["schemas"]["Role"];
+            user: string | null;
+            role: components["schemas"]["Role"];
         };
         RoleBindingCreate: {
-            idp_group: string;
+            idp_group?: string;
+            /** @description M17c: direct product membership; exactly one of idp_group/user */
+            user?: string;
             namespace?: string | null;
             /** @description M17 */
             product?: string | null;
@@ -1992,34 +2229,37 @@ export interface components {
         };
         /** @description From C8_TOKENS; hash never returned */
         Token: {
-            id?: string;
-            name?: string;
-            owner_sub?: string;
-            owner_resolved?: boolean;
-            namespace?: string | null;
-            role?: components["schemas"]["Role"];
-            expires_at?: string;
-            last_used_at?: string | null;
-            revoked_at?: string | null;
+            id: string;
+            name: string;
+            owner_sub: string;
+            /** @description Null until the owner has signed in once (AUTH-032); the token does not work before that */
+            owner_name: string | null;
+            namespace: string | null;
+            role: components["schemas"]["Role"];
+            expires_at: string;
+            last_used_at: string | null;
+            revoked_at: string | null;
         };
         AuditEvent: {
-            id?: number;
+            id: number;
             /** Format: date-time */
-            at?: string;
+            at: string;
             /** @enum {string} */
-            actor_type?: "user" | "token" | "system" | "parachute";
-            actor_id?: string | null;
-            actor_display?: string | null;
-            auth_method?: string | null;
-            namespace?: string | null;
-            action?: string;
-            target_type?: string | null;
-            target_id?: string | null;
+            actor_type: "user" | "token" | "system" | "parachute";
+            actor_id: string | null;
+            actor_display: string | null;
+            auth_method: string | null;
+            namespace: string | null;
+            action: string;
+            target_type: string | null;
+            target_id: string | null;
             /** @enum {string} */
-            outcome?: "success" | "denied" | "failed";
+            outcome: "success" | "denied" | "failed";
             /** @description Prod-gated actions include grant_id or grant_bypass */
-            details?: Record<string, never>;
-            request_id?: string | null;
+            details: {
+                [key: string]: unknown;
+            };
+            request_id: string | null;
         };
         /**
          * @description product.* .. migration.* from M17/M17b; discovery.* from M19/M20
@@ -2030,7 +2270,7 @@ export interface components {
             type: components["schemas"]["EventType"];
             /** Format: date-time */
             at: string;
-            namespace?: string | null;
+            namespace: string | null;
             /** @description Payload by type (10 catalogue) */
             data: components["schemas"]["Stack"] | components["schemas"]["Revision"] | components["schemas"]["Deployment"] | components["schemas"]["AccessGrant"] | components["schemas"]["AuditEvent"] | components["schemas"]["Target"] | components["schemas"]["Product"] | components["schemas"]["Asset"] | components["schemas"]["Environment"] | components["schemas"]["MigrationPlan"] | components["schemas"]["MigrationResult"] | components["schemas"]["DiscoveredWorkload"] | components["schemas"]["Finding"] | components["schemas"]["AccessRequest"] | components["schemas"]["DeploymentStep"] | {
                 namespace: string;
@@ -2040,34 +2280,34 @@ export interface components {
             };
         };
         Product: {
-            id?: string;
-            slug?: components["schemas"]["Slug"];
-            name?: string;
-            description?: string | null;
-            owner?: string | null;
-            links?: {
-                label?: string;
+            id: string;
+            slug: components["schemas"]["Slug"];
+            name: string;
+            description: string | null;
+            owner: string | null;
+            links: {
+                label: string;
                 /** Format: uri */
-                url?: string;
+                url: string;
             }[];
             /** @description null only for built-in unassigned */
-            approver_group?: string | null;
-            tags?: string[];
-            builtin?: boolean;
-            /** @description M17c: false = directory entry only (MEM-002) */
-            member?: boolean;
+            approver_group: string | null;
+            tags: string[];
+            builtin: boolean;
+            /** @description Always true since D-166: products the caller is not in are not returned */
+            member: boolean;
             /** @description M17c */
-            my_role?: components["schemas"]["Role"] | null;
-            /** @description M17c; display names only for directory entries */
-            owners?: components["schemas"]["User"][];
-            counts?: {
-                applications?: number;
-                stacks?: number;
-                prod?: number;
-                non_prod?: number;
-                unhealthy?: number;
-                open_findings?: number;
-                active_grants?: number;
+            my_role: components["schemas"]["Role"] | null;
+            /** @description M17c */
+            owners: components["schemas"]["User"][];
+            counts: {
+                applications: number;
+                stacks: number;
+                prod: number;
+                non_prod: number;
+                unhealthy: number;
+                open_findings: number;
+                active_grants: number;
             };
         };
         /** @description M17c: approver_group optional; creator becomes first owner */
@@ -2098,29 +2338,35 @@ export interface components {
             tags?: string[];
         };
         ProductList: {
-            items?: components["schemas"]["Product"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["Product"][];
+            next_cursor: string | null;
         };
         Environment: {
-            id?: string;
-            product?: string;
-            name?: components["schemas"]["Slug"];
-            tier?: components["schemas"]["EnvironmentTier"];
-            target?: string;
-            namespace?: string;
-            order?: number;
-            effective_tier?: components["schemas"]["EnvironmentTier"];
+            id: string;
+            product: string;
+            name: components["schemas"]["Slug"];
+            tier: components["schemas"]["EnvironmentTier"];
+            target: string;
+            namespace: string;
+            order: number;
+            effective_tier: components["schemas"]["EnvironmentTier"];
+            release_mode: components["schemas"]["ReleaseMode"];
+            /** @description Only in the event of a removal */
+            deleted?: boolean;
         };
+        /** @description Without namespace, a product operator adds a non-prod environment and Control 8 creates the namespace <product>-<name> (PRD-048). Naming a namespace, or prod, needs admin. */
         EnvironmentCreate: {
             name: components["schemas"]["Slug"];
             tier: components["schemas"]["EnvironmentTier"];
             target: components["schemas"]["Slug"];
-            namespace: components["schemas"]["Slug"];
+            namespace?: components["schemas"]["Slug"];
             order?: number;
             /** @description Product slug; required when tier=prod */
             confirm_prod?: string;
         };
         EnvironmentUpdate: {
+            /** @description Turning on automatic needs global_admin and a configured scanner */
+            release_mode?: components["schemas"]["ReleaseMode"];
             tier?: components["schemas"]["EnvironmentTier"];
             target?: components["schemas"]["Slug"];
             namespace?: components["schemas"]["Slug"];
@@ -2128,44 +2374,50 @@ export interface components {
             confirm_prod?: string;
         };
         ProductOverview: {
-            product?: components["schemas"]["Product"];
-            environments?: {
+            product: components["schemas"]["Product"];
+            environments: {
                 /** @description null = legacy column */
-                name?: string | null;
-                tier?: components["schemas"]["EnvironmentTier"];
-                target?: string;
-                namespace?: string;
-                order?: number;
+                name: string | null;
+                tier: components["schemas"]["EnvironmentTier"];
+                target: string;
+                namespace: string;
+                order: number;
             }[];
-            applications?: {
-                slug?: string;
-                name?: string;
-                managed_by?: string;
-                cells?: {
-                    environment?: string | null;
-                    target?: string;
-                    namespace?: string;
-                    stack?: string;
-                    state?: string;
-                    safety_profile?: components["schemas"]["SafetyProfile"] | null;
-                    desired_revision?: number | null;
-                    images?: {
-                        container?: string;
-                        image?: string;
-                        digest?: string | null;
+            applications: {
+                slug: string;
+                name: string;
+                managed_by: string;
+                cells: {
+                    environment: string | null;
+                    target: string;
+                    namespace: string;
+                    stack: string;
+                    state: string;
+                    safety_profile: components["schemas"]["SafetyProfile"] | null;
+                    desired_revision: number | null;
+                    images: {
+                        container: string;
+                        image: string;
+                        digest: string | null;
                     }[];
-                    health?: string;
-                    drift_count?: number;
-                    rollout?: {
-                        state?: string;
-                        result?: string | null;
+                    health: string;
+                    drift_count: number;
+                    rollout: {
+                        state: string;
+                        result: string | null;
                     } | null;
-                    pending_grants?: number;
-                    open_findings?: number;
+                    pending_grants: number;
+                    open_findings: number;
                 }[];
             }[];
-            totals?: {
-                [key: string]: number;
+            totals: {
+                apps: number;
+                stacks: number;
+                prod: number;
+                non_prod: number;
+                unhealthy: number;
+                open_findings: number;
+                active_grants: number;
             };
         };
         MigrationInput: {
@@ -2318,7 +2570,9 @@ export interface components {
             product?: string | null;
             namespace?: string | null;
             tier?: components["schemas"]["EnvironmentTier"];
-            details?: Record<string, never>;
+            details?: {
+                [key: string]: unknown;
+            };
             /** Format: date-time */
             first_seen?: string;
             /** Format: date-time */
@@ -2357,7 +2611,7 @@ export interface components {
             environment?: components["schemas"]["Slug"];
             stack: components["schemas"]["Slug"];
             /** @default as_is */
-            safety_profile: components["schemas"]["SafetyProfile"];
+            safety_profile?: components["schemas"]["SafetyProfile"];
         };
         Adoption: {
             id?: string;
@@ -2379,38 +2633,38 @@ export interface components {
             expires_at?: string;
         };
         User: {
-            id?: string;
-            display_name?: string;
-            email?: string | null;
+            id: string;
+            display_name: string;
+            email: string | null;
         };
         ProductMember: {
-            user?: components["schemas"]["User"];
-            role?: components["schemas"]["Role"];
+            user: components["schemas"]["User"];
+            role: components["schemas"]["Role"];
             /** @enum {string} */
-            via?: "user" | "group" | "owner";
-            group?: string | null;
+            via: "user" | "group" | "owner";
+            group: string | null;
         };
         AccessRequest: {
-            id?: string;
-            product?: string;
-            requester?: components["schemas"]["User"];
-            reason?: string;
+            id: string;
+            product: string;
+            requester: components["schemas"]["User"];
+            reason: string;
             /** @enum {string} */
-            requested_role?: "viewer" | "operator";
+            requested_role: "viewer" | "operator";
             /** @enum {string} */
-            status?: "requested" | "approved" | "denied" | "cancelled";
-            fallback_required?: boolean;
-            decided_by?: string | null;
+            status: "requested" | "approved" | "denied" | "cancelled";
+            fallback_required: boolean;
+            decided_by: string | null;
             /** Format: date-time */
-            decided_at?: string | null;
-            decision_note?: string | null;
-            granted_role?: string | null;
+            decided_at: string | null;
+            decision_note: string | null;
+            granted_role: string | null;
             /** Format: date-time */
-            created_at?: string;
+            created_at: string;
         };
         AccessRequestList: {
-            items?: components["schemas"]["AccessRequest"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["AccessRequest"][];
+            next_cursor: string | null;
         };
         DeploymentStep: {
             deployment?: string;
@@ -2426,7 +2680,9 @@ export interface components {
             /** Format: date-time */
             finished_at?: string | null;
             /** @description Redacted before/after and counts */
-            detail?: Record<string, never>;
+            detail?: {
+                [key: string]: unknown;
+            };
             error_code?: string | null;
             message?: string | null;
             hint?: string | null;
@@ -2485,8 +2741,8 @@ export interface components {
             expires_at?: string;
         };
         AuditList: {
-            items?: components["schemas"]["AuditEvent"][];
-            next_cursor?: string | null;
+            items: components["schemas"]["AuditEvent"][];
+            next_cursor: string | null;
         };
     };
     responses: {
@@ -2543,6 +2799,26 @@ export interface operations {
             429: components["responses"]["Problem"];
         };
     };
+    getSignInOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignInOptions"];
+                };
+            };
+        };
+    };
     getMe: {
         parameters: {
             query?: never;
@@ -2568,6 +2844,8 @@ export interface operations {
             query?: {
                 /** @description M17c/CTX-004: filter to one product */
                 product?: string;
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
             };
             header?: never;
             path?: never;
@@ -2748,7 +3026,10 @@ export interface operations {
     };
     listAssets: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
             header?: never;
             path: {
                 ns: components["parameters"]["ns"];
@@ -2868,7 +3149,10 @@ export interface operations {
     };
     listStacks: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
             header?: never;
             path: {
                 ns: components["parameters"]["ns"];
@@ -2980,7 +3264,10 @@ export interface operations {
     };
     listRevisions: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
             header?: never;
             path: {
                 ns: components["parameters"]["ns"];
@@ -3082,7 +3369,10 @@ export interface operations {
     };
     listDeployments: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
             header?: never;
             path: {
                 ns: components["parameters"]["ns"];
@@ -3187,7 +3477,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["Service"][];
+                        items: components["schemas"]["Service"][];
                     };
                 };
             };
@@ -3252,6 +3542,29 @@ export interface operations {
                 };
             };
             404: components["responses"]["Problem"];
+        };
+    };
+    listCurrentDeployments: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentList"];
+                };
+            };
         };
     };
     getDeployment: {
@@ -3409,7 +3722,10 @@ export interface operations {
     };
     listMyAccessGrants: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3542,6 +3858,26 @@ export interface operations {
             409: components["responses"]["Problem"];
         };
     };
+    getGitops: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitStatus"];
+                };
+            };
+        };
+    };
     getGlobalPolicy: {
         parameters: {
             query?: never;
@@ -3571,7 +3907,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PolicyRules"];
+                "application/json": components["schemas"]["PolicyRulesInput"];
             };
         };
         responses: {
@@ -3619,7 +3955,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PolicyRules"];
+                "application/json": components["schemas"]["PolicyRulesInput"];
             };
         };
         responses: {
@@ -3672,7 +4008,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["RoleBinding"][];
+                        items: components["schemas"]["RoleBinding"][];
                     };
                 };
             };
@@ -3738,7 +4074,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["Token"][];
+                        items: components["schemas"]["Token"][];
                     };
                 };
             };
@@ -3898,7 +4234,10 @@ export interface operations {
     };
     listApplications: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["limit"];
+                cursor?: components["parameters"]["cursor"];
+            };
             header?: never;
             path: {
                 product: components["parameters"]["product"];
@@ -4017,6 +4356,37 @@ export interface operations {
             };
         };
     };
+    promoteApplication: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product: components["parameters"]["product"];
+                app: components["schemas"]["Slug"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    reason: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Approved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Asset"];
+                };
+            };
+            400: components["responses"]["Problem"];
+            403: components["responses"]["Problem"];
+        };
+    };
     placeApplication: {
         parameters: {
             query?: never;
@@ -4049,6 +4419,68 @@ export interface operations {
             409: components["responses"]["Problem"];
         };
     };
+    getRelease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product: components["parameters"]["product"];
+                app: components["schemas"]["Slug"];
+                env: components["schemas"]["Slug"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Release"];
+                };
+            };
+            401: components["responses"]["Problem"];
+            404: components["responses"]["Problem"];
+        };
+    };
+    releaseVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product: components["parameters"]["product"];
+                app: components["schemas"]["Slug"];
+                env: components["schemas"]["Slug"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Image tag; latest is refused */
+                    version: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Release"];
+                };
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            403: components["responses"]["Problem"];
+            409: components["responses"]["Problem"];
+            422: components["responses"]["Problem"];
+        };
+    };
     listEnvironments: {
         parameters: {
             query?: never;
@@ -4067,7 +4499,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["Environment"][];
+                        items: components["schemas"]["Environment"][];
                     };
                 };
             };
@@ -4214,7 +4646,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["ProductMember"][];
+                        items: components["schemas"]["ProductMember"][];
                     };
                 };
             };
@@ -4290,7 +4722,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["User"][];
+                        items: components["schemas"]["User"][];
                     };
                 };
             };
@@ -4528,7 +4960,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["User"][];
+                        items: components["schemas"]["User"][];
                     };
                 };
             };
@@ -4703,7 +5135,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items?: components["schemas"]["DiscoveredNamespace"][];
+                        items: components["schemas"]["DiscoveredNamespace"][];
                     };
                 };
             };
@@ -5168,7 +5600,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -5218,3 +5652,6 @@ export interface operations {
         };
     };
 }
+type WithRequired<T, K extends keyof T> = T & {
+    [P in K]-?: T[P];
+};
