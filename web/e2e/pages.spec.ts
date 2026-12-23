@@ -139,7 +139,7 @@ for (const theme of THEMES) {
     await choose(page, theme)
     await serve(page, new FakeServer({ ...busy(), signIn: signInOptions({ provider: null, callback_url: 'https://c8.test/auth/callback' }) }))
     await open(page, '/setup', 'Setup')
-    await page.getByRole('button', { name: /^1\. / }).click()
+    for (const step of [/^1\. /, /^2\. /]) await page.getByRole('button', { name: step }).click()
     const choice = page.getByLabel('Where do people have their account?')
     for (const [name, { place, organization, group }] of Object.entries(PROVIDERS)) {
       await test.step(name, async () => {
