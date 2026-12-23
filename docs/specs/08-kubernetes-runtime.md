@@ -113,6 +113,8 @@ Evaluated as a pure function over informer-cached objects (K8S-063); all workloa
 | Job | `Complete` condition true; `Failed` condition → unhealthy immediately |
 | Others (Service, ConfigMap, PVC, CronJob, ...) | Applied without error |
 
+A Deployment, StatefulSet or DaemonSet also needs every container of its pods to have run for 10 s (D-182). Without a readiness probe, Kubernetes calls a container ready the moment it starts, also one that crashes a second later. Pods that ended or are being removed do not count. A probe is still the better check, because an app can also fail later than that.
+
 Immediately unhealthy (no need to wait for timeout): Deployment condition `Progressing=False` reason `ProgressDeadlineExceeded`, or any pod of the new revision in `CrashLoopBackOff` / `ImagePullBackOff` / `ErrImagePull` for > 60 s.
 
 ## Observe and drift (informers)

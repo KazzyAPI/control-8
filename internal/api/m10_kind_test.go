@@ -34,7 +34,7 @@ func TestKindM10_RolloutHealth(t *testing.T) {
 	m := newM10(t)
 	drv := k8s.NewDriver(dyn)
 	m.s.drivers = func(string) (rt.Driver, error) { return drv, nil }
-	m.s.now, m.s.tick = time.Now, background.Ticker
+	m.s.now, m.s.tick, m.timeout = time.Now, background.Ticker, 45
 	m.eng = inventory.New(m.s.db, time.Second)
 	WithInventory(m.eng)(m.s)
 	ctx, cancel := context.WithCancel(context.Background())

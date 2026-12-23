@@ -36,6 +36,8 @@ type m10 struct {
 	// clock is the time in milliseconds since 1970.
 	clock   atomic.Int64
 	stackID string
+	// timeout is the time that a rollout gets, in seconds.
+	timeout int
 }
 
 func (m *m10) advance(d time.Duration) { m.clock.Add(d.Milliseconds()) }
@@ -43,7 +45,7 @@ func (m *m10) advance(d time.Duration) { m.clock.Add(d.Milliseconds()) }
 // newM10 is newM7 with an inventory engine, a cache the test fills, and a clock it moves. Events are not limited to one a second;
 // TestEVT005_Coalescer covers that.
 func newM10(t *testing.T) *m10 {
-	m := &m10{m7: newM7(t), cache: &mutCache{}, beat: make(chan time.Time, 8)}
+	m := &m10{m7: newM7(t), cache: &mutCache{}, beat: make(chan time.Time, 8), timeout: 30}
 	m.clock.Store(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
 	m.eng = inventory.New(m.s.db, time.Millisecond)
 	WithInventory(m.eng)(m.s)
@@ -56,7 +58,7 @@ func newM10(t *testing.T) *m10 {
 }
 
 func (m *m10) revisionWith(manifests, profile string) {
-	b, _ := json.Marshal(map[string]any{"safety_profile": profile, "manifests": manifests, "rollout_timeout_seconds": 30})
+	b, _ := json.Marshal(map[string]any{"safety_profile": profile, "manifests": manifests, "rollout_timeout_seconds": m.timeout})
 	if w := m.do("POST", "/api/v1/namespaces/a/stacks/s1/revisions", string(b), m.op); w.Code != 201 {
 		m.t.Fatal(w.Body)
 	}

@@ -1,0 +1,65 @@
+# D-182: Kubernetes calls a container without a readiness probe ready the moment it starts, also one that crashes a second later. So a
+# workload that has all its copies is healthy only once their containers have run for a while.
+cases:
+- name: only just started
+  rev: 1
+  now: "2026-01-01T00:00:12Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: &plan [{kind: Deployment, metadata: {name: web}}]
+  cached:
+  - &web {kind: Deployment, metadata: {name: web, generation: 1, labels: {control-8/revision: "1"}}, spec: {replicas: 1}, status: {observedGeneration: 1, replicas: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1}}
+  - &started {kind: Pod, metadata: &pod {name: web-5d-a, creationTimestamp: "2026-01-01T00:00:01Z", ownerReferences: [{kind: ReplicaSet, name: web-5d}]}, status: {phase: Running, containerStatuses: [{name: app, state: {running: {startedAt: "2026-01-01T00:00:03Z"}}}]}}
+  want: {healthy: false, reason: "run for 10s", available: 1}
+- name: has run for long enough
+  rev: 1
+  now: "2026-01-01T00:00:13Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: *plan
+  cached: [*web, *started]
+  want: {healthy: true}
+- name: one container of two crashed and has just started again
+  rev: 1
+  now: "2026-01-01T00:00:30Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: *plan
+  cached:
+  - *web
+  - {kind: Pod, metadata: *pod, status: {phase: Running, containerStatuses: [{name: app, state: {running: {startedAt: "2026-01-01T00:00:03Z"}}}, {name: proxy, restartCount: 1, state: {running: {startedAt: "2026-01-01T00:00:29Z"}}}]}}
+  want: {healthy: false, reason: "run for 10s"}
+- name: ended although the counts still look good
+  rev: 1
+  now: "2026-01-01T00:00:30Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: *plan
+  cached:
+  - *web
+  - {kind: Pod, metadata: *pod, status: {phase: Running, containerStatuses: [{name: app, state: {terminated: {exitCode: 1}}}]}}
+  want: {healthy: false, failed: false, reason: "web-5d-a: app is not running"}
+- name: not started although the counts still look good
+  rev: 1
+  now: "2026-01-01T00:00:30Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: *plan
+  cached: [*web, {kind: Pod, metadata: *pod, status: {phase: Pending}}]
+  want: {healthy: false, reason: "web-5d-a has not started"}
+- name: pods that are gone, on their way out or of another workload do not matter
+  rev: 1
+  now: "2026-01-01T00:00:13Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: *plan
+  cached:
+  - *web
+  - *started
+  - {kind: Pod, metadata: *pod, status: {phase: Failed, reason: Evicted}}
+  - {kind: Pod, metadata: {name: web-4c-b, deletionTimestamp: "2026-01-01T00:00:10Z", ownerReferences: [{kind: ReplicaSet, name: web-4c}]}, status: {phase: Running, containerStatuses: [{name: app, state: {terminated: {exitCode: 0}}}]}}
+  - {kind: Pod, metadata: {name: api-9f-c, ownerReferences: [{kind: ReplicaSet, name: api-9f}]}, status: {phase: Pending}}
+  want: {healthy: true}
+- name: a finished job has nothing that runs
+  rev: 1
+  now: "2026-01-01T00:00:05Z"
+  since: "2026-01-01T00:00:00Z"
+  plan: [{kind: Job, metadata: {name: migrate}}]
+  cached:
+  - {kind: Job, metadata: {name: migrate, labels: {control-8/revision: "1"}}, spec: {}, status: {succeeded: 1, conditions: [{type: Complete, status: "True"}]}}
+  - {kind: Pod, metadata: {name: migrate-a, ownerReferences: [{kind: Job, name: migrate}]}, status: {phase: Running, containerStatuses: [{name: app, state: {terminated: {exitCode: 0}}}]}}
+  want: {healthy: true}

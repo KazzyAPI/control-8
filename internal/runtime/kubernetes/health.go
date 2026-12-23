@@ -9,8 +9,13 @@ import (
 	rt "github.com/KazzyAPI/control-8/internal/runtime"
 )
 
-// BadPodAfter is how long a pod may sit in a failing waiting state before the rollout is unhealthy (08).
-const BadPodAfter = 60 * time.Second
+const (
+	// BadPodAfter is how long a pod may sit in a failing waiting state before the rollout is unhealthy (08).
+	BadPodAfter = 60 * time.Second
+	// SteadyAfter is how long the containers of a workload have to run before it counts as healthy (D-182). Without a readiness probe,
+	// Kubernetes calls a container ready the moment it starts, also one that crashes a second later.
+	SteadyAfter = 10 * time.Second
+)
 
 // WorkloadHealth is one entry of deployment.rollout.workloads (02). Failed means it cannot recover by waiting.
 type WorkloadHealth struct {
@@ -71,6 +76,28 @@ func podFailure(p rt.Object, since, now time.Time) string {
 	return ""
 }
 
+// unsteady returns why a pod does not count yet: a container of it does not run, or only just started. A pod that has ended or is on its
+// way out does not matter.
+func unsteady(p rt.Object, now time.Time) string {
+	if phase := Str(p, "status", "phase"); phase == "Failed" || phase == "Succeeded" || Str(p, "metadata", "deletionTimestamp") != "" {
+		return ""
+	}
+	containers := List(p, "status", "containerStatuses")
+	if len(containers) == 0 {
+		return "pod " + Str(p, "metadata", "name") + " has not started"
+	}
+	for _, c := range containers {
+		started, err := time.Parse(time.RFC3339, Str(c, "state", "running", "startedAt"))
+		if err != nil {
+			return fmt.Sprintf("pod %s: %s is not running", Str(p, "metadata", "name"), Str(c, "name"))
+		}
+		if now.Sub(started) < SteadyAfter {
+			return fmt.Sprintf("started, and healthy once it has run for %s", SteadyAfter)
+		}
+	}
+	return ""
+}
+
 // ownedBy reports whether a pod belongs to the workload. The pods of a Deployment belong to a ReplicaSet named <deployment>-<hash>.
 func ownedBy(p rt.Object, kind, name string) bool {
 	for _, r := range List(p, "metadata", "ownerReferences") {
@@ -122,15 +149,19 @@ func workloadHealth(want rt.Object, cached []rt.Object, rev int, since, now time
 	default:
 		w.judge(o)
 	}
-	if w.Healthy || w.Failed {
+	if w.Failed || w.Healthy && w.Kind == "Job" {
 		return w
 	}
 	for _, p := range cached {
-		if Kind(p) == "Pod" && ownedBy(p, w.Kind, w.Name) {
-			if r := podFailure(p, since, now); r != "" {
-				w.Reason, w.Failed = r, true
-				break
-			}
+		if Kind(p) != "Pod" || !ownedBy(p, w.Kind, w.Name) {
+			continue
+		}
+		if w.Healthy {
+			w.Reason = unsteady(p, now)
+			w.Healthy = w.Reason == ""
+		} else if why := podFailure(p, since, now); why != "" {
+			w.Reason, w.Failed = why, true
+			break
 		}
 	}
 	return w
