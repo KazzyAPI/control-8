@@ -13,17 +13,36 @@ data:
   C8_PUBLIC_URL: http://localhost:8000
   C8_TARGETS: |
     [{"name": "home", "kind": "kubernetes", "environment_tier": "non-prod", "kube_auth": "in_cluster"}]
+  # How people sign in: docs/ops/sign-in.md, or step 2 of the Setup page. Google, for example:
+  # C8_OIDC_NAME: Google
+  # C8_OIDC_ISSUER: https://accounts.google.com
+  # C8_OIDC_CLIENT_ID: 1234.apps.googleusercontent.com
+  # C8_OIDC_ORGANIZATION: acme.com
+  # C8_BOOTSTRAP_ADMIN_GROUP: platform@acme.com
+  # Production releases are blocked unless this scanner reports a clean image (tokens go in the Secret). For the one in scanner.yaml:
+  # C8_SCANNER_URL: http://control8-scanner.control8.svc:8080
+  # Apps are read from this repository, one folder each:
+  # C8_GIT_ARCHIVE_URL: https://api.github.com/repos/acme/apps/tarball/main
+  # C8_GIT_WEB_URL: https://github.com/acme/apps/tree/main
+  # GitHub Actions may release what an app's `pipelines` list allows. GitHub Enterprise: its issuer; "off" turns it off.
+  # C8_PIPELINE_ISSUER: https://token.actions.githubusercontent.com
+  # A Logs button on each app (docs/ops/logs.md):
+  # C8_LOGS_URL: https://logs.example.com/search?q={product}/{app}/{environment}
 ---
 apiVersion: v1
 kind: Secret
 metadata: {name: control8-secrets, namespace: control8}
 type: Opaque
 stringData: {}
+  # C8_BREAKGLASS_HASH: ...   (docs/ops/install.md)
+  # C8_OIDC_CLIENT_SECRET: ...
   # Remote cluster: add a target with "kube_auth": "kubeconfig", "kubeconfig_env": "C8_KUBECONFIG_PROD_EU"
   # and put the kubeconfig content here (never in the ConfigMap):
   # C8_KUBECONFIG_PROD_EU: |
   #   apiVersion: v1
   #   kind: Config
+  # C8_SCANNER_TOKEN: ...
+  # C8_GIT_TOKEN: ...   (read-only)
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -39,18 +58,19 @@ spec:
   selector: {app: control8}
   ports: [{port: 8000, targetPort: 8000}]
 ---
+# One replica only (ARC-014).
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: control8, namespace: control8}
 spec:
-  replicas: 1                                      # ARC-014
+  replicas: 1
   strategy: {type: Recreate}
   selector: {matchLabels: {app: control8}}
   template:
     metadata: {labels: {app: control8}}
     spec:
       serviceAccountName: control8
-      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, runAsNonRoot: true}
+      securityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: control8
           image: ghcr.io/kazzyapi/control-8:dev

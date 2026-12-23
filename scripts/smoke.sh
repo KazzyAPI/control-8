@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# End-to-end smoke (M16): break-glass login, deploy a ConfigMap + pause Deployment to a non-prod and a prod
-# namespace through the API, verify the objects with kubectl, tear down.
+# End-to-end smoke (M16): break-glass login, deploy a ConfigMap + pause Deployment to a non-prod namespace through the API,
+# verify the objects with kubectl, check that a prod deploy waits for a second person, tear down.
 # Needs: curl, jq, kubectl (current context = the cluster Control 8 deploys to).
 # Env: C8_URL (default http://localhost:8000), C8_SMOKE_PASSWORD (break-glass password), C8_SMOKE_TARGET (default home).
 set -euo pipefail
@@ -27,12 +27,14 @@ api() {
   curl -sS -m 30 -o "$BODY" -w '%{http_code}' -X "$m" -b "$JAR" -c "$JAR" -H "X-CSRF-Token: $CSRF" \
     ${d:+-H 'Content-Type: application/json' -d "$d"} "$URL$p"
 }
-expect() { # expect WANT METHOD PATH [JSON]
+# expect WANT METHOD PATH [JSON]: fails unless the answer has the status WANT.
+expect() {
   local want=$1 got; shift
   got=$(api "$@") || die "curl failed: $*"
   [ "$got" = "$want" ] || die "$* -> $got, want $want"
 }
-wait_for() { # wait_for DESC SECONDS CMD...
+# wait_for DESC SECONDS CMD...: runs CMD once a second until it works.
+wait_for() {
   local desc=$1 n=$2; shift 2
   for _ in $(seq "$n"); do "$@" && return 0; sleep 1; done
   die "timeout: $desc"
@@ -54,10 +56,11 @@ wait_for "target $TARGET reachable" 90 target_up
 
 MANIFESTS=$'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: smoke-cfg}\ndata: {a: b}\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata: {name: pause}\nspec:\n  replicas: 1\n  selector: {matchLabels: {app: pause}}\n  template:\n    metadata: {labels: {app: pause}}\n    spec:\n      containers:\n        - {name: pause, image: "registry.k8s.io/pause:3.9"}\n'
 
-deploy() { # deploy NS TIER -> echoes the deployment id
+# deploy NS TIER: creates everything a first deployment needs and prints its id. Asset slugs are unique per product (D-149).
+deploy() {
   local ns=$1 tier=$2
   expect 201 POST /api/v1/namespaces "$(jq -nc --arg s "$ns" --arg t "$tier" '{slug:$s,display_name:$s,environment_tier:$t} + (if $t=="prod" then {approver_group:"smoke-approvers"} else {} end)')"
-  expect 201 POST "/api/v1/namespaces/$ns/assets" "$(jq -nc --arg s "web-$ns" '{slug:$s,name:"Web"}')" # D-149: asset slugs are unique per product, not per namespace
+  expect 201 POST "/api/v1/namespaces/$ns/assets" "$(jq -nc --arg s "web-$ns" '{slug:$s,name:"Web"}')"
   expect 201 POST "/api/v1/namespaces/$ns/stacks" "$(jq -nc --arg t "$TARGET" --arg a "web-$ns" '{slug:"s1",asset:$a,target:$t}')"
   expect 201 POST "/api/v1/namespaces/$ns/stacks/s1/revisions" "$(jq -nc --arg m "$MANIFESTS" '{safety_profile:"as_is",manifests:$m}')"
   expect 202 POST "/api/v1/namespaces/$ns/stacks/s1/deployments" "$(jq -nc --arg t "$tier" '{revision:1,confirm_safety_profile:"as_is",confirm_environment_tier:$t,reason:"smoke"}')"
@@ -75,20 +78,20 @@ for k in configmap/smoke-cfg deployment/pause; do
 done
 kubectl -n $NP get deployment pause -o jsonpath='{.metadata.labels.control-8/stack}' | grep -q . || die "no control-8/stack label"
 
-log "prod deploy (break-glass bypass, audited)"
+log "prod deploy waits for a second person, break-glass included (D-153)"
 ID=$(deploy $PROD prod)
-wait_for "prod deployment $ID succeeded" 240 dep_done "$ID"
+expect 200 GET "/api/v1/deployments/$ID"
+[ "$(jq -r .status "$BODY")" = pending_approval ] || die "prod deploy did not wait for an approver"
 [ "$(jq -r .grant_bypass "$BODY")" = break_glass ] || die "prod deploy not recorded as break-glass bypass"
 expect 200 GET "/api/v1/audit?namespace=$PROD&action=deployment.request"
 jq -e '[.items[]|select(.outcome=="success" and .details.grant_bypass=="break_glass")]|length>=1' "$BODY" >/dev/null || die "bypass not audited"
-kubectl -n $PROD get deployment pause >/dev/null || die "prod objects missing"
+kubectl -n $PROD get deployment pause >/dev/null 2>&1 && die "prod objects were applied without an approver"
+expect 403 POST "/api/v1/deployments/$ID/approve"
+expect 200 POST "/api/v1/deployments/$ID/cancel"
 
 log "teardown"
-for ns in $NP $PROD; do
-  t=non-prod; [ $ns = $PROD ] && t=prod
-  expect 202 DELETE "/api/v1/namespaces/$ns/stacks/s1" "{\"reason\":\"smoke\",\"confirm_environment_tier\":\"$t\"}"
-  tid=$(jq -r .id "$BODY")
-  wait_for "teardown $ns" 120 dep_done "$tid"
-  kubectl -n $ns get deployment pause >/dev/null 2>&1 && die "$ns objects survived teardown"
-done
+expect 202 DELETE "/api/v1/namespaces/$NP/stacks/s1" '{"reason":"smoke","confirm_environment_tier":"non-prod"}'
+tid=$(jq -r .id "$BODY")
+wait_for "teardown $NP" 120 dep_done "$tid"
+kubectl -n $NP get deployment pause >/dev/null 2>&1 && die "$NP objects survived teardown"
 log "OK"
